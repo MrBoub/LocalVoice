@@ -36,6 +36,12 @@ pub struct ModelCfg {
     pub render_ppm: f64,
     /// Render device in exclusive mode (one-period ping-pong buffer).
     pub render_exclusive: bool,
+    /// Shared mode as the Windows audio engine does it: once per period
+    /// (on time, it is the engine's own clock) it pulls exactly one period
+    /// from our buffer and signals the event; that chunk plays one period
+    /// later. Without this the shared device plays our buffer continuously
+    /// (like the harness' simulated sound card). Ignored when exclusive.
+    pub render_pull: bool,
     /// Thread wake-up lateness: uniform 0..`late_ms` on every event, plus
     /// with probability `spike_prob` an extra uniform 0..`spike_ms`.
     pub late_ms: f64,
@@ -64,6 +70,7 @@ impl ModelCfg {
             render_period: render,
             render_ppm: -15.0,
             render_exclusive,
+            render_pull: false,
             late_ms: 0.3,
             spike_prob: 0.01,
             spike_ms: 0.7,
@@ -250,6 +257,17 @@ pub fn run(c: &ModelCfg) -> ModelReport {
             written = written.max(due + c.render_period as u64);
             k = c.render_period;
             p.render(&mut out[..k]);
+        } else if c.render_pull {
+            // The engine pass at t_ren pulled [n P, (n+1) P).
+            let pulled = (ren_n + 1) * c.render_period as u64;
+            if started && written < pulled {
+                device_underruns += 1;
+            }
+            written = written.max(pulled);
+            let padding = (written - pulled) as usize;
+            let room = c.render_period * 3 - padding.min(c.render_period * 3);
+            k = render_request(c.render_period, padding, room);
+            p.render(&mut out[..k]);
         } else {
             if started && written < played {
                 device_underruns += 1;
@@ -264,12 +282,23 @@ pub fn run(c: &ModelCfg) -> ModelReport {
         if t >= c.warmup_s {
             warm.get_or_insert((p.stats, device_underruns));
             fill_sum += p.fill() as f64;
-            queue_sum += (written + k as u64).saturating_sub(played) as f64;
+            let reference = if c.render_pull && !c.render_exclusive {
+                // Played position: pulled so far, minus the engine period.
+                ren_n * c.render_period as u64
+            } else {
+                played
+            };
+            queue_sum += (written + k as u64).saturating_sub(reference) as f64;
             fill_n += 1;
             trough_min = trough_min.min(p.stats.trough);
         }
-        // Each sample j plays at j / rate_r.
-        for (o, j) in out[..k].iter().zip(written..) {
+        // Each sample j plays at j / rate_r (pull mode: one period later).
+        let engine = if c.render_pull && !c.render_exclusive {
+            c.render_period as u64
+        } else {
+            0
+        };
+        for (o, j) in out[..k].iter().zip(written + engine..) {
             let tp = j as f64 / rate_r;
             if tp < c.warmup_s {
                 continue;
@@ -379,9 +408,15 @@ pub fn standard_models() -> Vec<ModelCfg> {
         c
     };
     let std10 = || ModelCfg::new("10 ms → 10 ms (standaard)", 480, 480, false);
+    let pull = |mut c: ModelCfg| {
+        c.name = format!("{} +engine", c.name);
+        c.render_pull = true;
+        c
+    };
     vec![
         pc1_to_pc2(),
         pc2_to_pc1(),
+        pull(pc1_to_pc2()),
         bursty(pc1_to_pc2()),
         bursty(pc2_to_pc1()),
         busy(pc1_to_pc2()),
