@@ -1,0 +1,532 @@
+//! Playout: jitter buffer -> drift-compensating resampler -> render device.
+//!
+//! Nothing here is calibrated or stored. Everything adapts at runtime, so any
+//! combination of headsets on either PC works and re-adapts after a device
+//! change:
+//!
+//! * **Buffer target** – the controller regulates the *minimum* buffer fill
+//!   seen over each 0.5 s window (the trough) towards a target of
+//!   `SAFETY + min(remote capture period, local render period) + headroom`.
+//!   The period term covers the moment, once per clock-beat cycle, where a
+//!   render event and a sender burst swap order; it is derived from the live
+//!   device periods (the sender reports its own in every packet), so any
+//!   headset combination works without calibration. `headroom` grows by the
+//!   size of any underrun that still happens (network jitter) and decays
+//!   slowly.
+//! * **Clock drift** – the PI controller's integral term converges on the
+//!   ppm difference between the remote capture clock and the local render
+//!   clock; the resampler consumes input slightly faster or slower.
+//! * **Large excess** (start-up, after a stall) is removed by dropping whole
+//!   frames, preferably during a quiet moment.
+//! * **Loss / underrun** – repeat the last frame with a fade, then silence;
+//!   fade back in on recovery. Never a hard click.
+
+use crate::jitter::{JitterBuffer, Pop};
+use crate::protocol::{Frame, FRAME_SAMPLES, SAMPLE_RATE};
+
+/// Samples kept in reserve at the buffer's lowest point (2 ms).
+pub const SAFETY: usize = SAMPLE_RATE as usize / 500;
+/// Upper limit for underrun-driven extra headroom (20 ms).
+const MAX_HEADROOM: f64 = SAMPLE_RATE as f64 / 50.0;
+/// Headroom decay: 1 ms per 5 minutes, expressed per controller window.
+const HEADROOM_DECAY: f64 = (SAMPLE_RATE as f64 / 1000.0) / 600.0;
+/// Controller update interval (0.5 s of rendered audio).
+const WINDOW: usize = SAMPLE_RATE as usize / 2;
+/// Max resampling correction. ±1000 ppm = ±1.7 cents: inaudible.
+const MAX_PPM: f64 = 1000.0;
+// PI gains. The plant moves the trough by -0.024 samples per ppm per window,
+// so KP=4 / KI=0.1 give a critically damped loop (zeta ~ 1) that settles in
+// ~10 s. Higher KI made it ring with +-800 ppm swings in the simulations.
+const KP: f64 = 4.0; // ppm per sample of error
+const KI: f64 = 0.1; // ppm per sample of error, per window
+/// Windows before underruns start adding headroom (ignore start-up).
+const SETTLE_WINDOWS: u32 = 4;
+/// Excess above target (at the trough) that triggers frame dropping (5 ms).
+const SKIP_THRESHOLD: usize = SAMPLE_RATE as usize / 200;
+/// Frame peak below which a skip is inaudible enough to do right away.
+const QUIET_PEAK: i16 = 1000;
+/// Force a pending skip after this many windows even if it never gets quiet.
+const SKIP_MAX_WAIT: u32 = 4;
+
+/// Gain ramp steps per sample.
+const FADE_IN_STEP: f32 = 1.0 / 48.0; // 1 ms
+const FADE_OUT_STEP: f32 = 1.0 / FRAME_SAMPLES as f32; // over one 5 ms frame
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct PlayoutStats {
+    pub underruns: u64,
+    pub concealed: u64,
+    pub skipped_frames: u64,
+    /// Lowest fill in the last controller window, in samples.
+    pub trough: usize,
+    /// Current correction in ppm (+ = consuming faster).
+    pub ppm: f64,
+    /// Current trough target, in samples.
+    pub target: usize,
+    /// Output samples rendered so far.
+    pub rendered: u64,
+    /// Extra input samples consumed by resampling (+) or stretched (-).
+    pub resampled: f64,
+}
+
+impl PlayoutStats {
+    /// Total clock correction applied so far (resampling + dropped frames),
+    /// in ppm of rendered audio. Should equal the clock difference.
+    pub fn effective_ppm(&self) -> f64 {
+        if self.rendered == 0 {
+            return 0.0;
+        }
+        let extra = self.resampled + (self.skipped_frames * FRAME_SAMPLES as u64) as f64;
+        extra / self.rendered as f64 * 1e6
+    }
+}
+
+pub struct Playout {
+    pub jb: JitterBuffer,
+    frame: Frame,
+    pos: usize,
+    last_peak: i16,
+    gain: f32,
+    gain_target: f32,
+    gain_step: f32,
+    primed: bool,
+    in_underrun: bool,
+    empty_run: usize,
+    headroom: f64,
+    remote_period: usize,
+    render_period: usize,
+    // Resampler: 4-point history and fractional read position.
+    hist: [f32; 4],
+    frac: f64,
+    // Controller.
+    window_min: usize,
+    window_rendered: usize,
+    integral: f64,
+    skip_pending: usize,
+    skip_wait: u32,
+    windows: u32,
+    pub stats: PlayoutStats,
+}
+
+impl Default for Playout {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[inline]
+fn hermite(h: &[f32; 4], t: f32) -> f32 {
+    // Catmull-Rom between h[1] and h[2].
+    let c0 = h[1];
+    let c1 = 0.5 * (h[2] - h[0]);
+    let c2 = h[0] - 2.5 * h[1] + 2.0 * h[2] - 0.5 * h[3];
+    let c3 = 0.5 * (h[3] - h[0]) + 1.5 * (h[1] - h[2]);
+    ((c3 * t + c2) * t + c1) * t + c0
+}
+
+impl Playout {
+    pub fn new() -> Self {
+        Playout {
+            jb: JitterBuffer::new(),
+            frame: [0; FRAME_SAMPLES],
+            pos: FRAME_SAMPLES,
+            last_peak: 0,
+            gain: 0.0,
+            gain_target: 0.0,
+            gain_step: FADE_IN_STEP,
+            primed: false,
+            in_underrun: false,
+            empty_run: 0,
+            headroom: 0.0,
+            remote_period: FRAME_SAMPLES,
+            render_period: FRAME_SAMPLES,
+            hist: [0.0; 4],
+            frac: 1.0,
+            window_min: usize::MAX,
+            window_rendered: 0,
+            integral: 0.0,
+            skip_pending: 0,
+            skip_wait: 0,
+            windows: 0,
+            stats: PlayoutStats::default(),
+        }
+    }
+
+    /// Adds a received frame. `remote_period` is the sender's capture period
+    /// in samples (from the packet); 0 means unknown.
+    pub fn push(&mut self, seq: u64, remote_period: usize, frame: &Frame) {
+        if remote_period > 0 {
+            self.remote_period = remote_period;
+        }
+        self.jb.push(seq, frame);
+    }
+
+    /// Tells the playout the local render device period, in samples.
+    pub fn set_render_period(&mut self, frames: usize) {
+        self.render_period = frames.max(1);
+    }
+
+    /// The trough the controller aims for, in samples.
+    pub fn target(&self) -> usize {
+        SAFETY + self.remote_period.min(self.render_period) + self.headroom as usize
+    }
+
+    /// Samples ready to play: rest of the current frame + queued frames.
+    pub fn fill(&self) -> usize {
+        (FRAME_SAMPLES - self.pos) + self.jb.queued_frames() * FRAME_SAMPLES
+    }
+
+    /// Fills `out` completely. Call once per device event.
+    pub fn render(&mut self, out: &mut [i16]) {
+        if !self.primed {
+            // Wait until there is a safety margin plus one frame before (re)starting.
+            if self.fill() < SAFETY + FRAME_SAMPLES {
+                out.fill(0);
+                return;
+            }
+            self.primed = true;
+        }
+        let step = 1.0 + self.stats.ppm * 1e-6;
+        self.stats.rendered += out.len() as u64;
+        self.stats.resampled += out.len() as f64 * self.stats.ppm * 1e-6;
+        for o in out.iter_mut() {
+            while self.frac >= 1.0 {
+                self.frac -= 1.0;
+                let x = self.next_input();
+                self.hist = [self.hist[1], self.hist[2], self.hist[3], x];
+            }
+            let y = hermite(&self.hist, self.frac as f32);
+            *o = y.round().clamp(-32768.0, 32767.0) as i16;
+            self.frac += step;
+        }
+        self.observe(out.len());
+    }
+
+    fn next_input(&mut self) -> f32 {
+        if self.pos >= FRAME_SAMPLES {
+            self.fetch_frame();
+        }
+        let s = self.frame[self.pos] as f32;
+        self.pos += 1;
+        if self.gain < self.gain_target {
+            self.gain = (self.gain + self.gain_step).min(self.gain_target);
+        } else if self.gain > self.gain_target {
+            self.gain = (self.gain - self.gain_step).max(self.gain_target);
+        }
+        s * self.gain
+    }
+
+    fn fetch_frame(&mut self) {
+        self.pos = 0;
+        if self.skip_pending > 0
+            && (self.last_peak < QUIET_PEAK || self.skip_wait >= SKIP_MAX_WAIT)
+            && self.jb.queued_frames() > self.skip_pending + 1
+        {
+            let mut scratch = [0i16; FRAME_SAMPLES];
+            for _ in 0..self.skip_pending {
+                self.jb.pop(&mut scratch);
+            }
+            self.stats.skipped_frames += self.skip_pending as u64;
+            self.skip_pending = 0;
+            self.skip_wait = 0;
+        }
+        match self.jb.pop(&mut self.frame) {
+            Pop::Audio => {
+                if self.in_underrun {
+                    // We had to play silence: keep that much more in reserve.
+                    if self.windows >= SETTLE_WINDOWS {
+                        self.headroom = (self.headroom + self.empty_run as f64).min(MAX_HEADROOM);
+                    }
+                    self.in_underrun = false;
+                    self.empty_run = 0;
+                }
+                self.last_peak = self
+                    .frame
+                    .iter()
+                    .map(|s| s.saturating_abs())
+                    .max()
+                    .unwrap_or(0);
+                self.gain_target = 1.0;
+                self.gain_step = FADE_IN_STEP;
+            }
+            Pop::Lost => {
+                // `self.frame` still holds the previous frame: replay it fading out.
+                self.stats.concealed += 1;
+                self.gain_target = 0.0;
+                self.gain_step = FADE_OUT_STEP;
+            }
+            Pop::Empty => {
+                // Keep going with a fade to silence; nothing is consumed, so the
+                // stream resumes where it left off once data arrives.
+                if !self.in_underrun {
+                    self.stats.underruns += 1;
+                    self.in_underrun = true;
+                }
+                self.empty_run += FRAME_SAMPLES;
+                self.gain_target = 0.0;
+                self.gain_step = FADE_OUT_STEP;
+            }
+        }
+    }
+
+    fn observe(&mut self, rendered: usize) {
+        self.window_min = self.window_min.min(self.fill());
+        self.window_rendered += rendered;
+        if self.window_rendered < WINDOW {
+            return;
+        }
+        let trough = self.window_min;
+        self.window_min = usize::MAX;
+        self.window_rendered = 0;
+        self.stats.trough = trough;
+        self.windows = self.windows.saturating_add(1);
+        if self.skip_pending > 0 {
+            self.skip_wait += 1;
+        }
+
+        self.headroom = (self.headroom - HEADROOM_DECAY).max(0.0);
+        let target = self.target();
+        self.stats.target = target;
+        if trough > target + SKIP_THRESHOLD {
+            // Far too much buffered: drop whole frames instead of slowly
+            // resampling it away. Hold the drift estimate meanwhile.
+            self.skip_pending = (trough - target) / FRAME_SAMPLES;
+            self.stats.ppm = self.integral;
+            return;
+        }
+        let err = trough as f64 - target as f64;
+        self.integral = (self.integral + KI * err).clamp(-MAX_PPM, MAX_PPM);
+        self.stats.ppm = (KP * err + self.integral).clamp(-MAX_PPM, MAX_PPM);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Deterministic pseudo-random generator for the simulations.
+    struct Lcg(u64);
+    impl Lcg {
+        fn next_f64(&mut self) -> f64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (self.0 >> 11) as f64 / (1u64 << 53) as f64
+        }
+    }
+
+    #[test]
+    fn hermite_hits_sample_points() {
+        let h = [1.0, 2.0, 3.0, 4.0];
+        assert!((hermite(&h, 0.0) - 2.0).abs() < 1e-6);
+        assert!((hermite(&h, 1.0) - 3.0).abs() < 1e-6);
+        assert!((hermite(&h, 0.5) - 2.5).abs() < 1e-6); // linear data stays linear
+    }
+
+    #[test]
+    fn unity_ratio_is_transparent() {
+        let mut p = Playout::new();
+        let mut out = [0i16; FRAME_SAMPLES];
+        let mut collected = Vec::new();
+        for seq in 0..40u64 {
+            let mut f = [0i16; FRAME_SAMPLES];
+            for (i, s) in f.iter_mut().enumerate() {
+                *s = (((seq * FRAME_SAMPLES as u64 + i as u64) % 200) as i16 - 100) * 100;
+            }
+            p.push(seq, FRAME_SAMPLES, &f);
+            p.render(&mut out);
+            collected.extend_from_slice(&out);
+        }
+        assert_eq!(p.stats.underruns, 0);
+        // After the fade-in, output is the input delayed by a constant offset.
+        let tail = &collected[collected.len() - 1000..];
+        let max_step = tail
+            .windows(2)
+            .map(|w| (w[1] as i32 - w[0] as i32).abs())
+            .max()
+            .unwrap();
+        assert!(max_step <= 20_000, "unexpected discontinuity {max_step}");
+    }
+
+    #[test]
+    fn loss_is_concealed_without_underrun() {
+        let mut p = Playout::new();
+        let f = [1000i16; FRAME_SAMPLES];
+        let mut out = [0i16; FRAME_SAMPLES];
+        for seq in 0..3 {
+            p.push(seq, FRAME_SAMPLES, &f);
+        }
+        p.render(&mut out);
+        for seq in 3..50u64 {
+            if seq != 10 {
+                p.push(seq, FRAME_SAMPLES, &f);
+            }
+            p.render(&mut out);
+        }
+        assert_eq!(p.stats.concealed, 1);
+        assert_eq!(p.stats.underruns, 0);
+    }
+
+    struct SimResult {
+        underruns_after_warmup: u64,
+        max_trough_ms_after_warmup: f64,
+        avg_excess_ms: f64,
+        effective_ppm: f64,
+        concealed: u64,
+    }
+
+    /// Simulates a sender whose clock is off by `drift_ppm`, delivering bursts
+    /// of `burst` frames over a network with up to `jitter_ms` of jitter and
+    /// `loss` packet loss, to a receiver rendering every `render_period`
+    /// samples, for `seconds`.
+    fn simulate(
+        drift_ppm: f64,
+        burst: usize,
+        jitter_ms: f64,
+        loss: f64,
+        render_period: usize,
+        seconds: f64,
+    ) -> SimResult {
+        let rate = SAMPLE_RATE as f64;
+        let mut rng = Lcg(12345);
+        let mut p = Playout::new();
+        p.set_render_period(render_period);
+        let mut out = vec![0i16; render_period * 2];
+
+        let send_interval = burst as f64 * FRAME_SAMPLES as f64 / rate / (1.0 + drift_ppm * 1e-6);
+        let render_interval = render_period as f64 / rate;
+        let margin = SAFETY; // device queue target above one period
+        let mut next_send = 0.0;
+        let mut next_render = 0.003; // arbitrary phase
+        let mut seq = 0u64;
+        // In-flight packets: (arrival time, seq). Small, kept sorted by arrival.
+        let mut in_flight: Vec<(f64, u64)> = Vec::new();
+        let mut device_queue = 0.0f64; // samples queued in the render device
+        let mut last_render_t = 0.0;
+
+        let warmup = 10.0;
+        let mut underruns_at_warmup = None;
+        let mut max_trough = 0usize;
+        let mut excess_sum = 0.0f64;
+        let mut excess_n = 0u64;
+        let mut stats_at_warmup = None;
+        let frame = [500i16; FRAME_SAMPLES];
+
+        while next_render < seconds {
+            if next_send <= next_render {
+                // Packets of one burst leave back-to-back, so they share the
+                // burst's network/scheduling delay and arrive ~20 µs apart.
+                let burst_delay = 0.0003 + rng.next_f64() * jitter_ms / 1000.0;
+                for i in 0..burst {
+                    if rng.next_f64() >= loss {
+                        in_flight.push((next_send + burst_delay + i as f64 * 20e-6, seq));
+                    }
+                    seq += 1;
+                }
+                next_send += send_interval;
+                continue;
+            }
+            let t = next_render;
+            in_flight.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+            let ready = in_flight.iter().take_while(|(a, _)| *a <= t).count();
+            for (_, s) in in_flight.drain(..ready) {
+                p.push(s, burst * FRAME_SAMPLES, &frame);
+            }
+            device_queue = (device_queue - (t - last_render_t) * rate).max(0.0);
+            last_render_t = t;
+            let want = (render_period + margin).saturating_sub(device_queue as usize);
+            p.render(&mut out[..want]);
+            device_queue += want as f64;
+            next_render += render_interval;
+
+            if t >= warmup {
+                underruns_at_warmup.get_or_insert(p.stats.underruns);
+                stats_at_warmup.get_or_insert(p.stats);
+                max_trough = max_trough.max(p.stats.trough);
+                excess_sum += p.stats.trough as f64 - p.stats.target as f64;
+                excess_n += 1;
+            }
+        }
+        SimResult {
+            underruns_after_warmup: p.stats.underruns - underruns_at_warmup.unwrap_or(0),
+            max_trough_ms_after_warmup: max_trough as f64 * 1000.0 / rate,
+            avg_excess_ms: excess_sum / excess_n.max(1) as f64 * 1000.0 / rate,
+            effective_ppm: {
+                // Correction applied after warm-up only.
+                let w = stats_at_warmup.unwrap_or_default();
+                let extra = (p.stats.resampled - w.resampled)
+                    + ((p.stats.skipped_frames - w.skipped_frames) * FRAME_SAMPLES as u64) as f64;
+                extra / (p.stats.rendered - w.rendered).max(1) as f64 * 1e6
+            },
+            concealed: p.stats.concealed,
+        }
+    }
+
+    fn check(name: &str, r: &SimResult, drift: f64) {
+        println!(
+            "{name}: underruns {} | correction {:.1} ppm (drift {drift}) | \
+             avg above target {:.2} ms | trough max {:.2} ms | concealed {}",
+            r.underruns_after_warmup,
+            r.effective_ppm,
+            r.avg_excess_ms,
+            r.max_trough_ms_after_warmup,
+            r.concealed
+        );
+        assert_eq!(r.underruns_after_warmup, 0, "{name}: underruns");
+        assert!(
+            (r.effective_ppm - drift).abs() < 10.0,
+            "{name}: drift not compensated"
+        );
+        assert!(
+            r.avg_excess_ms < 4.0,
+            "{name}: buffer sits too far above target"
+        );
+        assert!(r.max_trough_ms_after_warmup < 25.0, "{name}: latency spike");
+    }
+
+    const THREE_HOURS: f64 = 3.0 * 3600.0;
+
+    #[test]
+    fn three_hours_sender_fast_10ms_devices() {
+        let r = simulate(200.0, 2, 1.0, 0.0, 480, THREE_HOURS);
+        check("+200 ppm, 10 ms", &r, 200.0);
+    }
+
+    #[test]
+    fn three_hours_sender_slow_mixed_devices() {
+        let r = simulate(-200.0, 1, 1.0, 0.0, 128, THREE_HOURS);
+        check("-200 ppm, 5 ms -> 2.67 ms", &r, -200.0);
+    }
+
+    #[test]
+    fn three_hours_sender_slow_10ms_devices() {
+        let r = simulate(-200.0, 2, 1.0, 0.0, 480, THREE_HOURS);
+        check("-200 ppm, 10 ms", &r, -200.0);
+    }
+
+    #[test]
+    fn same_period_both_sides_slow_drift() {
+        // Worst case for beating: equal periods, tiny drift (crossing every ~8 min).
+        let r = simulate(20.0, 2, 0.5, 0.0, 480, THREE_HOURS);
+        check("+20 ppm, 10 ms -> 10 ms", &r, 20.0);
+    }
+
+    #[test]
+    fn packet_loss_is_concealed_and_bounded() {
+        let r = simulate(100.0, 2, 1.0, 0.001, 480, 1800.0);
+        println!(
+            "loss 0.1%: underruns {} concealed {} trough max {:.2} ms avg above target {:.2} ms",
+            r.underruns_after_warmup, r.concealed, r.max_trough_ms_after_warmup, r.avg_excess_ms
+        );
+        // ~720 packets lost in 30 min; each may cost at most one glitch.
+        assert!(r.underruns_after_warmup + r.concealed < 1000);
+        assert!(r.max_trough_ms_after_warmup < 25.0);
+    }
+
+    #[test]
+    fn bursty_sender_smooth_receiver() {
+        let r = simulate(50.0, 2, 0.5, 0.0, 128, 600.0);
+        check("+50 ppm, 10 ms -> 2.67 ms", &r, 50.0);
+    }
+}

@@ -2,4 +2,8 @@
 //! See `spec-localvoice.md` for the design.
 
 pub mod audio;
+pub mod jitter;
+pub mod playout;
 pub mod protocol;
+#[cfg(windows)]
+pub mod session;

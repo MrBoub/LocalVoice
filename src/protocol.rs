@@ -79,6 +79,46 @@ impl Header {
     }
 }
 
+/// One 5 ms frame of mono audio.
+pub type Frame = [i16; FRAME_SAMPLES];
+
+/// Audio payload: `capture_period u16 LE | FRAME_SAMPLES x i16 LE`.
+/// The sender's device capture period (in samples) lets the receiver show an
+/// end-to-end latency estimate; it is not needed for playout itself.
+pub const AUDIO_PAYLOAD_LEN: usize = 2 + FRAME_BYTES;
+pub const AUDIO_PACKET_LEN: usize = HEADER_LEN + AUDIO_PAYLOAD_LEN;
+
+/// Serialises an audio packet into `out`. Never allocates.
+pub fn encode_audio(
+    seq: u64,
+    capture_period: u16,
+    frame: &Frame,
+    out: &mut [u8; AUDIO_PACKET_LEN],
+) {
+    let n = Header {
+        kind: PacketType::Audio,
+        counter: seq,
+    }
+    .write(out);
+    out[n..n + 2].copy_from_slice(&capture_period.to_le_bytes());
+    for (dst, s) in out[n + 2..].chunks_exact_mut(2).zip(frame.iter()) {
+        dst.copy_from_slice(&s.to_le_bytes());
+    }
+}
+
+/// Parses an audio payload (after [`Header::parse`]). Returns the sender's
+/// capture period, or `None` if the payload has the wrong size.
+pub fn decode_audio(payload: &[u8], frame: &mut Frame) -> Option<u16> {
+    if payload.len() != AUDIO_PAYLOAD_LEN {
+        return None;
+    }
+    let period = u16::from_le_bytes([payload[0], payload[1]]);
+    for (s, src) in frame.iter_mut().zip(payload[2..].chunks_exact(2)) {
+        *s = i16::from_le_bytes([src[0], src[1]]);
+    }
+    Some(period)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -101,6 +141,28 @@ mod tests {
         let (parsed, payload) = Header::parse(&buf).unwrap();
         assert_eq!(parsed, h);
         assert_eq!(payload, &[7, 8, 9]);
+    }
+
+    #[test]
+    fn audio_roundtrip() {
+        let mut frame = [0i16; FRAME_SAMPLES];
+        for (i, s) in frame.iter_mut().enumerate() {
+            *s = (i as i16).wrapping_mul(137);
+        }
+        let mut buf = [0u8; AUDIO_PACKET_LEN];
+        encode_audio(42, 480, &frame, &mut buf);
+        let (h, payload) = Header::parse(&buf).unwrap();
+        assert_eq!(
+            h,
+            Header {
+                kind: PacketType::Audio,
+                counter: 42
+            }
+        );
+        let mut back = [0i16; FRAME_SAMPLES];
+        assert_eq!(decode_audio(payload, &mut back), Some(480));
+        assert_eq!(back, frame);
+        assert_eq!(decode_audio(&payload[1..], &mut back), None);
     }
 
     #[test]

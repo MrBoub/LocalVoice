@@ -9,6 +9,8 @@
 //! * Stream category GameChat so Windows does not duck game audio (D13).
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::thread;
 
 use windows::core::{w, Result, GUID};
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
@@ -342,4 +344,51 @@ impl Endpoint {
         unsafe { self.client.Stop()? };
         Ok(())
     }
+}
+
+pub fn describe(label: &str, i: &EndpointInfo) {
+    println!(
+        "{label}: {}\n    {} Hz, {} ch, {:?}, periode {:.2} ms ({} frames), buffer {} frames, {}",
+        i.name,
+        i.format.sample_rate,
+        i.format.channels,
+        i.format.sample,
+        i.period_ms(),
+        i.period_frames,
+        i.buffer_frames,
+        if i.low_latency {
+            "IAudioClient3 low-latency"
+        } else {
+            "standaard (autoconvert)"
+        },
+    );
+}
+
+/// Spawns a thread that initialises COM + MMCSS, opens the default device for
+/// `dir`, sends its [`EndpointInfo`] (or the error) over `info_tx`, then runs
+/// `body` until it returns.
+pub fn spawn_audio_thread<F>(
+    dir: Direction,
+    info_tx: mpsc::Sender<std::result::Result<EndpointInfo, String>>,
+    body: F,
+) -> thread::JoinHandle<()>
+where
+    F: FnOnce(&Endpoint) -> windows::core::Result<()> + Send + 'static,
+{
+    thread::Builder::new()
+        .name(format!("{dir:?}").to_lowercase())
+        .spawn(move || {
+            let result = (|| {
+                let _com = ComGuard::new()?;
+                let _mmcss = MmcssGuard::pro_audio();
+                let ep = Endpoint::open_default(dir)?;
+                let _ = info_tx.send(Ok(ep.info.clone()));
+                body(&ep)
+            })();
+            if let Err(e) = result {
+                let _ = info_tx.send(Err(format!("{dir:?}: {e}")));
+                eprintln!("{dir:?}-thread gestopt: {e}");
+            }
+        })
+        .expect("spawn audio thread")
 }
