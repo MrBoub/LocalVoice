@@ -138,7 +138,7 @@ impl AudioBackend for SimBackend {
                 while !stop.load(Ordering::Relaxed) {
                     // Period n is complete once its last sample has been taken.
                     max_late = max_late.max(sleep_until(at(t0, (n + 1) * period, rate)));
-                    if n % 100 == 0 {
+                    if n.is_multiple_of(100) {
                         *late_slot.lock().unwrap() = max_late;
                     }
                     signal.generate(n * period, &mut buf);

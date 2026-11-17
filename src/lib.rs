@@ -2,6 +2,7 @@
 //! See `spec-localvoice.md` for the design.
 
 pub mod audio;
+pub mod config;
 pub mod crypto;
 pub mod engine;
 pub mod gate;
@@ -12,3 +13,6 @@ pub mod platform;
 pub mod playout;
 pub mod protocol;
 pub mod session;
+#[cfg(windows)]
+pub mod ui;
+pub mod ui_model;
