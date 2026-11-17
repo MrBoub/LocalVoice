@@ -64,6 +64,9 @@ pub struct EndpointInfo {
     pub buffer_frames: u32,
     /// True when the IAudioClient3 low-latency path is used.
     pub low_latency: bool,
+    /// Diagnostics for the log: the periods the shared-mode engine offers,
+    /// or why exclusive/low-latency was not possible. May be empty.
+    pub detail: String,
 }
 
 impl EndpointInfo {
@@ -436,7 +439,7 @@ impl Endpoint {
             let mix_fmt = parse_format(mix);
             let result = Self::init(&client3, mix, mix_fmt);
             CoTaskMemFree(Some(mix as *const _));
-            let (format, period_frames, low_latency) = result?;
+            let (format, period_frames, low_latency, detail) = result?;
 
             let event = EventHandle(CreateEventW(None, false, false, None)?);
             client3.SetEventHandle(event.0)?;
@@ -451,6 +454,7 @@ impl Endpoint {
                     period_frames,
                     buffer_frames,
                     low_latency,
+                    detail,
                 },
                 mode: ShareMode::Shared,
                 device_id,
@@ -549,6 +553,7 @@ impl Endpoint {
                 period_frames: buffer_frames,
                 buffer_frames,
                 low_latency: true,
+                detail: format!("exclusive, min. apparaatperiode {min_hns} x 100 ns"),
             },
             mode: ShareMode::Exclusive,
             device_id,
@@ -560,16 +565,31 @@ impl Endpoint {
         client: &IAudioClient3,
         mix: *const WAVEFORMATEX,
         mix_fmt: Option<DeviceFormat>,
-    ) -> Result<(DeviceFormat, u32, bool)> {
+    ) -> Result<(DeviceFormat, u32, bool, String)> {
+        let mut detail = String::new();
         // Preferred: low-latency shared stream in the native mix format.
         if let Some(fmt) = mix_fmt.filter(|f| f.sample_rate == INTERNAL_RATE) {
             let (mut def, mut fund, mut min, mut max) = (0u32, 0u32, 0u32, 0u32);
             client.GetSharedModeEnginePeriod(mix, &mut def, &mut fund, &mut min, &mut max)?;
-            if client
-                .InitializeSharedAudioStream(AUDCLNT_STREAMFLAGS_EVENTCALLBACK, min, mix, None)
-                .is_ok()
-            {
-                return Ok((fmt, min, true));
+            // The engine runs at one period for all its streams: if another
+            // app already runs it at a larger one, ours gets that one too.
+            let mut cur_fmt = std::ptr::null_mut();
+            let mut cur = 0u32;
+            let _ = client.GetCurrentSharedModeEnginePeriod(&mut cur_fmt, &mut cur);
+            if !cur_fmt.is_null() {
+                CoTaskMemFree(Some(cur_fmt as *const _));
+            }
+            detail = format!(
+                "engine-periodes (frames): standaard {def}, fundamenteel {fund}, min {min}, max {max}, nu {cur}"
+            );
+            match client.InitializeSharedAudioStream(
+                AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                min,
+                mix,
+                None,
+            ) {
+                Ok(()) => return Ok((fmt, min, true, detail)),
+                Err(e) => detail = format!("{detail}; InitializeSharedAudioStream: {e}"),
             }
         }
 
@@ -590,7 +610,7 @@ impl Endpoint {
         let mut period_hns = 0i64;
         client.GetDevicePeriod(Some(&mut period_hns), None)?;
         let period_frames = (period_hns as u64 * INTERNAL_RATE as u64 / 10_000_000) as u32;
-        Ok((fmt, period_frames, false))
+        Ok((fmt, period_frames, false, detail))
     }
 
     fn wait(&self) -> bool {

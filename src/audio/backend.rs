@@ -171,10 +171,17 @@ impl WasapiBackend {
         let i = &ep.info;
         StreamInfo {
             name: i.name.clone(),
-            format: format!(
-                "{} Hz, {} ch, {:?}",
-                i.format.sample_rate, i.format.channels, i.format.sample
-            ),
+            format: if i.detail.is_empty() {
+                format!(
+                    "{} Hz, {} ch, {:?}",
+                    i.format.sample_rate, i.format.channels, i.format.sample
+                )
+            } else {
+                format!(
+                    "{} Hz, {} ch, {:?} ({})",
+                    i.format.sample_rate, i.format.channels, i.format.sample, i.detail
+                )
+            },
             period_frames: i.period_frames,
             buffer_frames: i.buffer_frames,
             low_latency: i.low_latency,
