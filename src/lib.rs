@@ -4,6 +4,7 @@
 pub mod audio;
 pub mod harness;
 pub mod jitter;
+pub mod link;
 pub mod playout;
 pub mod protocol;
 pub mod session;
