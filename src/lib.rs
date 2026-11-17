@@ -2,6 +2,7 @@
 //! See `spec-localvoice.md` for the design.
 
 pub mod audio;
+pub mod gate;
 pub mod harness;
 pub mod jitter;
 pub mod link;
