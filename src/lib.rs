@@ -2,6 +2,7 @@
 //! See `spec-localvoice.md` for the design.
 
 pub mod audio;
+pub mod crypto;
 pub mod jitter;
 pub mod playout;
 pub mod protocol;
