@@ -6,7 +6,10 @@
 //!
 //! * **Buffer target** – the controller regulates the *minimum* buffer fill
 //!   seen over each 0.5 s window (the trough) towards a target of
-//!   `SAFETY + min(remote capture period, local render period) + headroom`.
+//!   `SAFETY + queue margin + min(remote capture period, local render
+//!   period) + headroom`. The queue margin is how much more than one period
+//!   a render event has recently asked for (at most `SAFETY`): 0 for an
+//!   exclusive-mode device, which always asks for exactly one period.
 //!   The period term covers the moment, once per clock-beat cycle, where a
 //!   render event and a sender burst swap order; it is derived from the live
 //!   device periods (the sender reports its own in every packet), so any
@@ -128,6 +131,10 @@ pub struct Playout {
     stall_wait: u32,
     /// Troughs of the last few windows; their minimum steers the controller.
     troughs: [usize; HISTORY],
+    /// Largest render request above one render period, in this window and
+    /// in the last few (same ring index as `troughs`).
+    window_excess: usize,
+    excess: [usize; HISTORY],
     trough_idx: usize,
     windows: u32,
     pub stats: PlayoutStats,
@@ -175,6 +182,9 @@ impl Playout {
             stall_pending: 0,
             stall_wait: 0,
             troughs: [usize::MAX; HISTORY],
+            // Until requests have been seen, assume the worst (full margin).
+            window_excess: 0,
+            excess: [SAFETY; HISTORY],
             trough_idx: 0,
             windows: 0,
             stats: PlayoutStats::default(),
@@ -199,11 +209,23 @@ impl Playout {
     ///
     /// At the "crossing" moment a render event can arrive just before the
     /// sender's burst. That event still takes up to one render period plus
-    /// the device-queue margin (`SAFETY`) from the buffer, so the trough must
-    /// cover `min(burst, period)` *and* two safety margins. With only one
-    /// margin, precise timers (found on a quiet Windows PC) ran it dry.
+    /// whatever the device queue is short of (up to `SAFETY` with
+    /// [`render_request`]) from the buffer, so the trough must cover
+    /// `min(burst, period)`, that queue margin *and* a safety margin. With
+    /// only one margin, precise timers (found on a quiet Windows PC) ran it
+    /// dry. The queue margin is measured: an exclusive-mode device always
+    /// asks for exactly one period and needs none.
     pub fn target(&self) -> usize {
-        2 * SAFETY + self.remote_period.min(self.render_period) + self.headroom as usize
+        SAFETY
+            + self.queue_margin()
+            + self.remote_period.min(self.render_period)
+            + self.headroom as usize
+    }
+
+    /// Largest recent render request above one render period (≤ `SAFETY`).
+    fn queue_margin(&self) -> usize {
+        let seen = self.excess.iter().copied().max().unwrap_or(SAFETY);
+        seen.max(self.window_excess).min(SAFETY)
     }
 
     /// Samples ready to play: rest of the current frame + queued frames.
@@ -231,6 +253,9 @@ impl Playout {
             }
             self.primed = true;
         }
+        self.window_excess = self
+            .window_excess
+            .max(out.len().saturating_sub(self.render_period));
         let step = 1.0 + self.stats.ppm * 1e-6;
         self.stats.rendered += out.len() as u64;
         self.stats.resampled += out.len() as f64 * self.stats.ppm * 1e-6;
@@ -368,6 +393,10 @@ impl Playout {
             self.stall_wait += 1;
         }
         self.troughs[self.trough_idx] = trough;
+        if self.primed {
+            self.excess[self.trough_idx] = self.window_excess;
+        }
+        self.window_excess = 0;
         self.trough_idx = (self.trough_idx + 1) % HISTORY;
         let low = self.troughs.iter().copied().min().unwrap_or(trough);
 
@@ -489,6 +518,28 @@ mod tests {
         render_period: usize,
         seconds: f64,
     ) -> SimResult {
+        simulate_dev(
+            drift_ppm,
+            burst,
+            jitter_ms,
+            loss,
+            render_period,
+            false,
+            seconds,
+        )
+    }
+
+    /// [`simulate`] with a choice of render device: `exclusive` asks for
+    /// exactly one period per event (WASAPI exclusive ping-pong buffer).
+    fn simulate_dev(
+        drift_ppm: f64,
+        burst: usize,
+        jitter_ms: f64,
+        loss: f64,
+        render_period: usize,
+        exclusive: bool,
+        seconds: f64,
+    ) -> SimResult {
         let rate = SAMPLE_RATE as f64;
         let mut rng = Lcg(12345);
         let mut p = Playout::new();
@@ -536,7 +587,11 @@ mod tests {
             }
             device_queue = (device_queue - (t - last_render_t) * rate).max(0.0);
             last_render_t = t;
-            let want = (render_period + margin).saturating_sub(device_queue as usize);
+            let want = if exclusive {
+                render_period
+            } else {
+                (render_period + margin).saturating_sub(device_queue as usize)
+            };
             p.render(&mut out[..want]);
             device_queue += want as f64;
             next_render += render_interval;
@@ -612,6 +667,36 @@ mod tests {
         // Worst case for beating: equal periods, tiny drift (crossing every ~8 min).
         let r = simulate(20.0, 2, 0.5, 0.0, 480, THREE_HOURS);
         check("+20 ppm, 10 ms -> 10 ms", &r, 20.0);
+    }
+
+    #[test]
+    fn three_hours_exclusive_render_equal_periods() {
+        // Exclusive render (no queue margin in the target) at the sender's
+        // period: the crossing moment must still not run the buffer dry.
+        let r = simulate_dev(30.0, 1, 1.0, 0.0, FRAME_SAMPLES, true, THREE_HOURS);
+        check("+30 ppm, 5 ms -> 5 ms exclusive", &r, 30.0);
+        let r = simulate_dev(-30.0, 1, 1.0, 0.0, 144, true, THREE_HOURS);
+        check("-30 ppm, 5 ms -> 3 ms exclusive", &r, -30.0);
+    }
+
+    #[test]
+    fn exclusive_render_needs_no_queue_margin() {
+        let mut p = Playout::new();
+        p.set_render_period(144);
+        assert_eq!(p.target(), 2 * SAFETY + FRAME_SAMPLES.min(144));
+        let f = [100i16; FRAME_SAMPLES];
+        let mut out = [0i16; 144];
+        let mut seq = 0;
+        for _ in 0..(3 * SAMPLE_RATE as usize / 144) {
+            while p.fill() < 1000 {
+                p.push(seq, FRAME_SAMPLES, &f);
+                seq += 1;
+            }
+            p.render(&mut out);
+        }
+        assert_eq!(p.stats.underruns, 0);
+        // Constant one-period requests for > 2 s: the margin is gone.
+        assert_eq!(p.target(), SAFETY + 144);
     }
 
     #[test]
