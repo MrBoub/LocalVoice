@@ -1,0 +1,203 @@
+//! Simulated sound card for the test harness. Runs in real time on its own
+//! threads like a WASAPI device: delivers/consumes audio in fixed periods,
+//! with its own sample clock that can be off by `ppm` (clock drift).
+//!
+//! * Capture: every period, generates the next `period` samples from a
+//!   [`Signal`] and hands them to the session.
+//! * Render: models the device queue exactly. The device plays one sample
+//!   every 1/rate seconds, forever; if the queue is empty it plays silence
+//!   (a device underrun). Everything it "plays" is appended to a
+//!   [`Recording`], so the harness can analyse what the listener would hear.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use super::backend::{AudioBackend, CaptureFn, RenderFn, StreamInfo};
+
+pub const RATE: f64 = 48_000.0;
+
+/// Deterministic test signal, addressed by absolute sample index.
+pub trait Signal: Send {
+    fn generate(&mut self, start_index: u64, out: &mut [i16]);
+}
+
+#[derive(Debug, Clone)]
+pub struct SimDevice {
+    pub name: String,
+    /// Period in frames (480 = 10 ms, 128 = 2.67 ms).
+    pub period: u32,
+    /// Clock error of this device in ppm (+ = runs fast).
+    pub ppm: f64,
+}
+
+impl SimDevice {
+    pub fn new(name: &str, period: u32, ppm: f64) -> Self {
+        SimDevice {
+            name: name.into(),
+            period,
+            ppm,
+        }
+    }
+    fn rate(&self) -> f64 {
+        RATE * (1.0 + self.ppm * 1e-6)
+    }
+    fn info(&self) -> StreamInfo {
+        StreamInfo {
+            name: format!("{} (sim)", self.name),
+            format: format!("48000 Hz, 1 ch, sim, {:+.0} ppm", self.ppm),
+            period_frames: self.period,
+            buffer_frames: self.period * 3,
+            low_latency: self.period < 480,
+        }
+    }
+}
+
+/// What the simulated render device played.
+#[derive(Debug, Default)]
+pub struct Recording {
+    /// Moment sample 0 was (or would have been) played.
+    pub start: Option<Instant>,
+    /// Actual sample rate of the device (includes its ppm error).
+    pub rate: f64,
+    pub samples: Vec<i16>,
+    /// Times the device ran dry after having started playing.
+    pub device_underruns: u64,
+    /// Worst wake-up lateness of the render thread (scheduler noise), ms.
+    pub max_late_ms: f64,
+}
+
+pub struct SimBackend {
+    pub capture: SimDevice,
+    pub render: SimDevice,
+    signal: Mutex<Option<Box<dyn Signal>>>,
+    /// Moment capture sample 0 was taken, and the capture clock rate.
+    pub capture_start: Arc<Mutex<Option<(Instant, f64)>>>,
+    /// Worst wake-up lateness of the capture thread, ms.
+    pub capture_max_late_ms: Arc<Mutex<f64>>,
+    pub recording: Arc<Mutex<Recording>>,
+}
+
+impl SimBackend {
+    pub fn new(capture: SimDevice, render: SimDevice, signal: Box<dyn Signal>) -> Self {
+        SimBackend {
+            capture,
+            render,
+            signal: Mutex::new(Some(signal)),
+            capture_start: Arc::new(Mutex::new(None)),
+            capture_max_late_ms: Arc::new(Mutex::new(0.0)),
+            recording: Arc::new(Mutex::new(Recording::default())),
+        }
+    }
+}
+
+/// Sleeps until `deadline`; returns how late we actually woke up, in ms.
+fn sleep_until(deadline: Instant) -> f64 {
+    let now = Instant::now();
+    if deadline > now {
+        thread::sleep(deadline - now);
+    }
+    Instant::now()
+        .saturating_duration_since(deadline)
+        .as_secs_f64()
+        * 1000.0
+}
+
+fn at(t0: Instant, samples: u64, rate: f64) -> Instant {
+    t0 + Duration::from_secs_f64(samples as f64 / rate)
+}
+
+impl AudioBackend for SimBackend {
+    fn start_capture(
+        &self,
+        stop: Arc<AtomicBool>,
+        mut on_audio: CaptureFn,
+    ) -> Result<(StreamInfo, JoinHandle<()>), String> {
+        let mut signal = self
+            .signal
+            .lock()
+            .unwrap()
+            .take()
+            .ok_or("sim capture already started")?;
+        let dev = self.capture.clone();
+        let start_slot = self.capture_start.clone();
+        let late_slot = self.capture_max_late_ms.clone();
+        let handle = thread::Builder::new()
+            .name("sim-capture".into())
+            .spawn(move || {
+                let rate = dev.rate();
+                let period = dev.period as u64;
+                let mut buf = vec![0i16; dev.period as usize];
+                let t0 = Instant::now();
+                *start_slot.lock().unwrap() = Some((t0, rate));
+                let mut n = 0u64;
+                let mut max_late = 0.0f64;
+                while !stop.load(Ordering::Relaxed) {
+                    // Period n is complete once its last sample has been taken.
+                    max_late = max_late.max(sleep_until(at(t0, (n + 1) * period, rate)));
+                    if n % 100 == 0 {
+                        *late_slot.lock().unwrap() = max_late;
+                    }
+                    signal.generate(n * period, &mut buf);
+                    on_audio(&buf, dev.period);
+                    n += 1;
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        Ok((self.capture.info(), handle))
+    }
+
+    fn start_render(
+        &self,
+        stop: Arc<AtomicBool>,
+        mut fill: RenderFn,
+    ) -> Result<(StreamInfo, JoinHandle<()>), String> {
+        let dev = self.render.clone();
+        let rec = self.recording.clone();
+        let info = self.render.info();
+        let buffer = info.buffer_frames as u64;
+        let handle = thread::Builder::new()
+            .name("sim-render".into())
+            .spawn(move || {
+                let rate = dev.rate();
+                let period = dev.period as u64;
+                let mut out = vec![0i16; buffer as usize];
+                let t0 = Instant::now();
+                {
+                    let mut r = rec.lock().unwrap();
+                    r.start = Some(t0);
+                    r.rate = rate;
+                    r.samples.reserve(rate as usize * 60);
+                }
+                let mut written = 0u64; // samples handed to the device so far
+                let mut n = 0u64;
+                while !stop.load(Ordering::Relaxed) {
+                    let played = n * period; // the device clock never stops
+                    let mut r = rec.lock().unwrap();
+                    if written < played {
+                        // Device ran dry: it played silence for the gap.
+                        if written > 0 {
+                            r.device_underruns += 1;
+                        }
+                        r.samples.resize(played as usize, 0);
+                        written = played;
+                    }
+                    let padding = written - played;
+                    let room = (buffer - padding) as usize;
+                    let k = fill(&mut out[..room], padding as u32, dev.period).min(room);
+                    r.samples.extend_from_slice(&out[..k]);
+                    written += k as u64;
+                    drop(r);
+                    n += 1;
+                    let late = sleep_until(at(t0, n * period, rate));
+                    if late > 0.0 {
+                        let mut r = rec.lock().unwrap();
+                        r.max_late_ms = r.max_late_ms.max(late);
+                    }
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        Ok((info, handle))
+    }
+}

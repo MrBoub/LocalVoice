@@ -179,8 +179,9 @@ impl Playout {
     /// Fills `out` completely. Call once per device event.
     pub fn render(&mut self, out: &mut [i16]) {
         if !self.primed {
-            // Wait until there is a safety margin plus one frame before (re)starting.
-            if self.fill() < SAFETY + FRAME_SAMPLES {
+            // Start once the buffer holds the full target plus one frame, so
+            // the controller does not have to slowly stretch up to the target.
+            if self.fill() < self.target() + FRAME_SAMPLES {
                 out.fill(0);
                 return;
             }
@@ -279,7 +280,11 @@ impl Playout {
         self.window_min = usize::MAX;
         self.window_rendered = 0;
         self.stats.trough = trough;
-        self.windows = self.windows.saturating_add(1);
+        // Only count windows in which audio is actually flowing: before the
+        // first packet the render thread idles and those windows say nothing.
+        if self.primed {
+            self.windows = self.windows.saturating_add(1);
+        }
         if self.skip_pending > 0 {
             self.skip_wait += 1;
         }

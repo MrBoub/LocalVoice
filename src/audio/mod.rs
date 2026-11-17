@@ -1,6 +1,8 @@
 //! Audio I/O. `convert` is portable; the WASAPI backend is Windows-only.
 
+pub mod backend;
 pub mod convert;
+pub mod sim;
 
 #[cfg(windows)]
 pub mod loopback;
