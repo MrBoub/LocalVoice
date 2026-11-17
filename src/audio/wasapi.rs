@@ -7,8 +7,14 @@
 //! * Otherwise → classic `Initialize` with AUTOCONVERTPCM so Windows resamples
 //!   to 48 kHz for us (default period, usually 10 ms).
 //! * Stream category GameChat so Windows does not duck game audio (D13).
-//! * Exclusive mode ("Lage-latency modus", D4) via [`Endpoint::open_default_with`]
-//!   with [`ShareMode::Exclusive`]; see `Endpoint::open_exclusive`.
+//! * Exclusive mode ("Lage-latency modus", D4) via [`Endpoint::open`] /
+//!   [`Endpoint::open_default_with`] with [`ShareMode::Exclusive`]; see
+//!   `Endpoint::open_exclusive`. [`open_with_fallback`] adds the automatic
+//!   shared-mode fallback plus the tray notice.
+//! * A user-chosen device ("Instellingenvenster": Microfoon / Uitvoer) is
+//!   opened by id ([`Endpoint::open`]); when it is gone we fall back to the
+//!   Windows default (spec: "Apparaten wisselen"). [`list_devices`] fills the
+//!   settings dropdowns.
 //!
 //! Errors keep their WASAPI HRESULT. Use [`is_device_invalidated`] to detect
 //! an unplugged/changed device (reopen the stream) and
@@ -18,7 +24,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::thread;
 
-use windows::core::{w, Interface, Result, GUID};
+use windows::core::{w, Interface, Result, GUID, HSTRING};
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Foundation::{CloseHandle, E_INVALIDARG, HANDLE, S_OK, WAIT_OBJECT_0};
 use windows::Win32::Media::Audio::*;
@@ -33,6 +39,7 @@ use windows::Win32::System::Threading::{
     WaitForSingleObject,
 };
 
+pub use super::backend::DeviceEntry;
 use super::convert::{DeviceFormat, SampleFormat};
 use super::exclusive::{aligned_period_hns, channel_mask, FormatCandidate, EXCLUSIVE_CANDIDATES};
 pub use super::exclusive::{ExclusiveUnavailable, ShareMode};
@@ -120,6 +127,9 @@ pub struct Endpoint {
     /// `IMMDevice::GetId` of the opened device, to compare with the device
     /// ids in `platform::device_notify::DeviceEvent`.
     pub device_id: String,
+    /// True when a specific device id was requested but that device no
+    /// longer exists (or is not active), so the Windows default was opened.
+    pub fell_back_to_default: bool,
 }
 
 /// True when `e` means the endpoint is gone or was reconfigured
@@ -206,6 +216,66 @@ unsafe fn activate_exclusive_client(device: &IMMDevice) -> Result<IAudioClient> 
     Ok(client)
 }
 
+fn flow(dir: Direction) -> EDataFlow {
+    match dir {
+        Direction::Capture => eCapture,
+        Direction::Render => eRender,
+    }
+}
+
+fn enumerator() -> Result<IMMDeviceEnumerator> {
+    unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
+}
+
+/// Active endpoints for `dir`, with the Windows default (role eConsole)
+/// flagged. Must be called on a thread that holds a [`ComGuard`].
+pub fn list_devices(dir: Direction) -> Result<Vec<DeviceEntry>> {
+    unsafe {
+        let enumerator = enumerator()?;
+        let default_id = enumerator
+            .GetDefaultAudioEndpoint(flow(dir), eConsole)
+            .ok()
+            .and_then(|d| device_id(&d).ok());
+        let collection = enumerator.EnumAudioEndpoints(flow(dir), DEVICE_STATE_ACTIVE)?;
+        let count = collection.GetCount()?;
+        let mut out = Vec::with_capacity(count as usize);
+        for i in 0..count {
+            let Ok(device) = collection.Item(i) else {
+                continue;
+            };
+            let Ok(id) = device_id(&device) else {
+                continue;
+            };
+            let name = friendly_name(&device).unwrap_or_else(|_| "<onbekend>".into());
+            let is_default = default_id.as_deref() == Some(id.as_str());
+            out.push(DeviceEntry {
+                id,
+                name,
+                is_default,
+            });
+        }
+        Ok(out)
+    }
+}
+
+/// Resolves `device_id` to an active device, or the default (eConsole) one.
+/// The bool is true when `device_id` was given but could not be used.
+fn resolve_device(dir: Direction, device_id: Option<&str>) -> Result<(IMMDevice, bool)> {
+    unsafe {
+        let enumerator = enumerator()?;
+        if let Some(id) = device_id {
+            if let Ok(device) = enumerator.GetDevice(&HSTRING::from(id)) {
+                // GetDevice also returns unplugged/disabled endpoints.
+                if device.GetState().is_ok_and(|s| s == DEVICE_STATE_ACTIVE) {
+                    return Ok((device, false));
+                }
+            }
+        }
+        let device = enumerator.GetDefaultAudioEndpoint(flow(dir), eConsole)?;
+        Ok((device, device_id.is_some()))
+    }
+}
+
 fn friendly_name(device: &IMMDevice) -> Result<String> {
     unsafe {
         let store = device.OpenPropertyStore(STGM_READ)?;
@@ -288,18 +358,30 @@ impl Endpoint {
     /// call [`exclusive_unavailable`]; if it returns `Some`, open again with
     /// [`ShareMode::Shared`] and show the notice.
     pub fn open_default_with(dir: Direction, mode: ShareMode) -> Result<Self> {
+        Self::open(dir, None, mode)
+    }
+
+    /// Opens `device_id` (an `IMMDevice::GetId` string, e.g. from
+    /// [`list_devices`]) or, for `None`, the Windows default device (role
+    /// eConsole) for `dir` in `mode`. If `device_id` no longer exists or is
+    /// not active, the default device is opened instead and
+    /// [`Endpoint::fell_back_to_default`] is set. Must be called on a thread
+    /// that holds a [`ComGuard`].
+    ///
+    /// Same exclusive-mode rules as [`Endpoint::open_default_with`].
+    pub fn open(dir: Direction, device_id: Option<&str>, mode: ShareMode) -> Result<Self> {
+        let (device, fell_back_to_default) = resolve_device(dir, device_id)?;
+        let mut ep = Self::open_device(&device, mode)?;
+        ep.fell_back_to_default = fell_back_to_default;
+        Ok(ep)
+    }
+
+    fn open_device(device: &IMMDevice, mode: ShareMode) -> Result<Self> {
         unsafe {
-            let enumerator: IMMDeviceEnumerator =
-                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-            let flow = match dir {
-                Direction::Capture => eCapture,
-                Direction::Render => eRender,
-            };
-            let device = enumerator.GetDefaultAudioEndpoint(flow, eConsole)?;
-            let name = friendly_name(&device).unwrap_or_else(|_| "<onbekend>".into());
-            let device_id = device_id(&device).unwrap_or_default();
+            let name = friendly_name(device).unwrap_or_else(|_| "<onbekend>".into());
+            let device_id = device_id(device).unwrap_or_default();
             if mode == ShareMode::Exclusive {
-                return Self::open_exclusive(&device, name, device_id);
+                return Self::open_exclusive(device, name, device_id);
             }
 
             let client3: IAudioClient3 = device.Activate(CLSCTX_ALL, None)?;
@@ -333,6 +415,7 @@ impl Endpoint {
                 },
                 mode: ShareMode::Shared,
                 device_id,
+                fell_back_to_default: false,
             })
         }
     }
@@ -414,6 +497,7 @@ impl Endpoint {
             },
             mode: ShareMode::Exclusive,
             device_id,
+            fell_back_to_default: false,
         })
     }
 
@@ -586,9 +670,52 @@ pub fn describe(label: &str, i: &EndpointInfo) {
     );
 }
 
+/// Dutch tray notice for a chosen device that was not found.
+pub fn fallback_notice(dir: Direction) -> &'static str {
+    match dir {
+        Direction::Capture => "Gekozen microfoon niet gevonden, Windows-standaard gebruikt.",
+        Direction::Render => "Gekozen uitvoerapparaat niet gevonden, Windows-standaard gebruikt.",
+    }
+}
+
+/// Opens `device_id` (or the default) for `dir`; with `low_latency` it tries
+/// exclusive mode first and, if [`exclusive_unavailable`] says so, reopens in
+/// shared mode. Returns the endpoint plus a Dutch tray notice describing any
+/// fallback (chosen device → default and/or exclusive → shared), or `None`.
+/// Must be called on a thread that holds a [`ComGuard`].
+pub fn open_with_fallback(
+    dir: Direction,
+    device_id: Option<&str>,
+    low_latency: bool,
+) -> Result<(Endpoint, Option<String>)> {
+    let mut exclusive_notice = None;
+    let ep = if low_latency {
+        match Endpoint::open(dir, device_id, ShareMode::Exclusive) {
+            Ok(ep) => ep,
+            Err(e) => match exclusive_unavailable(&e) {
+                Some(why) => {
+                    exclusive_notice = Some(why.notice());
+                    Endpoint::open(dir, device_id, ShareMode::Shared)?
+                }
+                None => return Err(e),
+            },
+        }
+    } else {
+        Endpoint::open(dir, device_id, ShareMode::Shared)?
+    };
+    let notices: Vec<&str> = ep
+        .fell_back_to_default
+        .then(|| fallback_notice(dir))
+        .into_iter()
+        .chain(exclusive_notice)
+        .collect();
+    let notice = (!notices.is_empty()).then(|| notices.join(" "));
+    Ok((ep, notice))
+}
+
 /// Spawns a thread that initialises COM + MMCSS, opens the default device for
-/// `dir`, sends its [`EndpointInfo`] (or the error) over `info_tx`, then runs
-/// `body` until it returns.
+/// `dir` in shared mode, sends its [`EndpointInfo`] (or the error) over
+/// `info_tx`, then runs `body` until it returns.
 pub fn spawn_audio_thread<F>(
     dir: Direction,
     info_tx: mpsc::Sender<std::result::Result<EndpointInfo, String>>,
@@ -597,14 +724,40 @@ pub fn spawn_audio_thread<F>(
 where
     F: FnOnce(&Endpoint) -> windows::core::Result<()> + Send + 'static,
 {
+    spawn_audio_thread_with(
+        dir,
+        None,
+        false,
+        info_tx,
+        |ep, _notice| ep.info.clone(),
+        body,
+    )
+}
+
+/// Like [`spawn_audio_thread`], but opens `device_id` / `low_latency` via
+/// [`open_with_fallback`] and sends `report(&endpoint, notice)` over
+/// `info_tx` once the device is open.
+pub fn spawn_audio_thread_with<T, R, F>(
+    dir: Direction,
+    device_id: Option<String>,
+    low_latency: bool,
+    info_tx: mpsc::Sender<std::result::Result<T, String>>,
+    report: R,
+    body: F,
+) -> thread::JoinHandle<()>
+where
+    T: Send + 'static,
+    R: FnOnce(&Endpoint, Option<String>) -> T + Send + 'static,
+    F: FnOnce(&Endpoint) -> windows::core::Result<()> + Send + 'static,
+{
     thread::Builder::new()
         .name(format!("{dir:?}").to_lowercase())
         .spawn(move || {
             let result = (|| {
                 let _com = ComGuard::new()?;
                 let _mmcss = MmcssGuard::pro_audio();
-                let ep = Endpoint::open_default(dir)?;
-                let _ = info_tx.send(Ok(ep.info.clone()));
+                let (ep, notice) = open_with_fallback(dir, device_id.as_deref(), low_latency)?;
+                let _ = info_tx.send(Ok(report(&ep, notice)));
                 body(&ep)
             })();
             if let Err(e) = result {

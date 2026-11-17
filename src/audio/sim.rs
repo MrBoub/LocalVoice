@@ -50,6 +50,8 @@ impl SimDevice {
             period_frames: self.period,
             buffer_frames: self.period * 3,
             low_latency: self.period < 480,
+            notice: None,
+            device_id: self.name.clone(),
         }
     }
 }
