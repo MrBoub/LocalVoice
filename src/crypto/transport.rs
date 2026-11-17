@@ -262,7 +262,7 @@ mod tests {
 
     #[test]
     fn roundtrip_both_directions() {
-        assert_eq!(AUDIO, 482);
+        assert_eq!(AUDIO, 2 + crate::protocol::FRAME_BYTES);
         let (i, r) = pair();
         let mut ct = [0u8; AUDIO + TAG_LEN];
         let mut pt = [0u8; AUDIO];

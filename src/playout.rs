@@ -57,9 +57,13 @@ const STALL_MAX_WAIT: u32 = 2;
 /// every other window; steering on the minimum over 2 s sees those dips.
 const HISTORY: usize = 4;
 
+/// Largest headroom increase from one underrun (5 ms): the silence played
+/// can be much longer than the shortfall that caused it.
+const MAX_BUMP: usize = SAMPLE_RATE as usize / 200;
+
 /// Gain ramp steps per sample.
 const FADE_IN_STEP: f32 = 1.0 / 48.0; // 1 ms
-const FADE_OUT_STEP: f32 = 1.0 / FRAME_SAMPLES as f32; // over one 5 ms frame
+const FADE_OUT_STEP: f32 = 1.0 / FRAME_SAMPLES as f32; // over one frame
 
 /// How many samples the render callback writes at a device event: enough to
 /// keep one period plus [`SAFETY`] queued in the device (shared mode), but
@@ -236,10 +240,11 @@ impl Playout {
     /// Fills `out` completely. Call once per device event.
     pub fn render(&mut self, out: &mut [i16]) {
         if !self.primed {
-            // Start once the buffer holds the target plus one sender burst:
-            // right after starting a render takes about that much, so the
-            // first trough lands on the target instead of below it.
-            let start_at = self.target() + self.remote_period.max(FRAME_SAMPLES);
+            // Start once the buffer holds the target plus one sender burst
+            // or this render request, whichever is larger: right after
+            // starting a render takes about that much, so the first trough
+            // lands on the target instead of below it.
+            let start_at = self.target() + self.remote_period.max(FRAME_SAMPLES).max(out.len());
             // A backlog (packets that piled up while the device was being
             // opened) would only add latency: keep just what we start with.
             while self.fill() > start_at + FRAME_SAMPLES && self.jb.queued_frames() > 1 {
@@ -333,10 +338,8 @@ impl Playout {
                 if self.in_underrun {
                     // We had to play silence: keep that much more in reserve.
                     if self.windows >= SETTLE_WINDOWS {
-                        // One glitch raises the reserve by at most one frame:
-                        // the silence played can be much longer than the
-                        // shortfall that caused it.
-                        let bump = self.empty_run.min(FRAME_SAMPLES) as f64;
+                        // One glitch raises the reserve by at most MAX_BUMP.
+                        let bump = self.empty_run.min(MAX_BUMP) as f64;
                         self.headroom = (self.headroom + bump).min(MAX_HEADROOM);
                     }
                     self.in_underrun = false;
@@ -507,7 +510,7 @@ mod tests {
     }
 
     /// Simulates a sender whose clock is off by `drift_ppm`, delivering bursts
-    /// of `burst` frames over a network with up to `jitter_ms` of jitter and
+    /// of `burst` samples (its capture period, whole frames) over a network with up to `jitter_ms` of jitter and
     /// `loss` packet loss, to a receiver rendering every `render_period`
     /// samples, for `seconds`.
     fn simulate(
@@ -546,7 +549,9 @@ mod tests {
         p.set_render_period(render_period);
         let mut out = vec![0i16; render_period * 2];
 
-        let send_interval = burst as f64 * FRAME_SAMPLES as f64 / rate / (1.0 + drift_ppm * 1e-6);
+        let send_interval = burst as f64 / rate / (1.0 + drift_ppm * 1e-6);
+        let remote_period = burst;
+        let burst = burst / FRAME_SAMPLES;
         let render_interval = render_period as f64 / rate;
         let margin = SAFETY; // device queue target above one period
         let mut next_send = 0.0;
@@ -583,7 +588,7 @@ mod tests {
             in_flight.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
             let ready = in_flight.iter().take_while(|(a, _)| *a <= t).count();
             for (_, s) in in_flight.drain(..ready) {
-                p.push(s, burst * FRAME_SAMPLES, &frame);
+                p.push(s, remote_period, &frame);
             }
             device_queue = (device_queue - (t - last_render_t) * rate).max(0.0);
             last_render_t = t;
@@ -646,26 +651,26 @@ mod tests {
 
     #[test]
     fn three_hours_sender_fast_10ms_devices() {
-        let r = simulate(200.0, 2, 1.0, 0.0, 480, THREE_HOURS);
+        let r = simulate(200.0, 480, 1.0, 0.0, 480, THREE_HOURS);
         check("+200 ppm, 10 ms", &r, 200.0);
     }
 
     #[test]
     fn three_hours_sender_slow_mixed_devices() {
-        let r = simulate(-200.0, 1, 1.0, 0.0, 128, THREE_HOURS);
+        let r = simulate(-200.0, 240, 1.0, 0.0, 128, THREE_HOURS);
         check("-200 ppm, 5 ms -> 2.67 ms", &r, -200.0);
     }
 
     #[test]
     fn three_hours_sender_slow_10ms_devices() {
-        let r = simulate(-200.0, 2, 1.0, 0.0, 480, THREE_HOURS);
+        let r = simulate(-200.0, 480, 1.0, 0.0, 480, THREE_HOURS);
         check("-200 ppm, 10 ms", &r, -200.0);
     }
 
     #[test]
     fn same_period_both_sides_slow_drift() {
         // Worst case for beating: equal periods, tiny drift (crossing every ~8 min).
-        let r = simulate(20.0, 2, 0.5, 0.0, 480, THREE_HOURS);
+        let r = simulate(20.0, 480, 0.5, 0.0, 480, THREE_HOURS);
         check("+20 ppm, 10 ms -> 10 ms", &r, 20.0);
     }
 
@@ -673,23 +678,34 @@ mod tests {
     fn three_hours_exclusive_render_equal_periods() {
         // Exclusive render (no queue margin in the target) at the sender's
         // period: the crossing moment must still not run the buffer dry.
-        let r = simulate_dev(30.0, 1, 1.0, 0.0, FRAME_SAMPLES, true, THREE_HOURS);
+        let r = simulate_dev(30.0, 240, 1.0, 0.0, 240, true, THREE_HOURS);
         check("+30 ppm, 5 ms -> 5 ms exclusive", &r, 30.0);
-        let r = simulate_dev(-30.0, 1, 1.0, 0.0, 144, true, THREE_HOURS);
+        let r = simulate_dev(-30.0, 240, 1.0, 0.0, 144, true, THREE_HOURS);
         check("-30 ppm, 5 ms -> 3 ms exclusive", &r, -30.0);
+    }
+
+    #[test]
+    fn three_hours_users_pcs() {
+        // The field setup: 3 ms mics; PC1 renders exclusive at 3 ms, PC2
+        // shared at 10 ms.
+        let r = simulate_dev(40.0, 144, 1.0, 0.0, 144, true, THREE_HOURS);
+        check("+40 ppm, 3 ms -> 3 ms exclusive", &r, 40.0);
+        let r = simulate(-40.0, 144, 1.0, 0.0, 480, THREE_HOURS);
+        check("-40 ppm, 3 ms -> 10 ms shared", &r, -40.0);
     }
 
     #[test]
     fn exclusive_render_needs_no_queue_margin() {
         let mut p = Playout::new();
         p.set_render_period(144);
-        assert_eq!(p.target(), 2 * SAFETY + FRAME_SAMPLES.min(144));
         let f = [100i16; FRAME_SAMPLES];
+        p.push(0, 240, &f);
+        assert_eq!(p.target(), 2 * SAFETY + 144);
         let mut out = [0i16; 144];
-        let mut seq = 0;
+        let mut seq = 1;
         for _ in 0..(3 * SAMPLE_RATE as usize / 144) {
             while p.fill() < 1000 {
-                p.push(seq, FRAME_SAMPLES, &f);
+                p.push(seq, 240, &f);
                 seq += 1;
             }
             p.render(&mut out);
@@ -701,20 +717,21 @@ mod tests {
 
     #[test]
     fn packet_loss_is_concealed_and_bounded() {
-        let r = simulate(100.0, 2, 1.0, 0.001, 480, 1800.0);
+        let r = simulate(100.0, 480, 1.0, 0.001, 480, 1800.0);
         println!(
             "loss 0.1%: underruns {} concealed {} trough max {:.2} ms avg above target {:.2} ms",
             r.underruns_after_warmup, r.concealed, r.max_trough_ms_after_warmup, r.avg_excess_ms
         );
-        // ~720 packets lost in 30 min; each may cost at most one glitch.
-        assert!(r.underruns_after_warmup + r.concealed < 1000);
+        // 0.1% of the packets are lost; each may cost at most one glitch.
+        let lost = 1800.0 * (SAMPLE_RATE as f64 / FRAME_SAMPLES as f64) * 0.001;
+        assert!(((r.underruns_after_warmup + r.concealed) as f64) < 1.4 * lost);
         // Target is 2*SAFETY + 10 ms = 14 ms; one extra burst plus skip slack on top.
         assert!(r.max_trough_ms_after_warmup < 27.0);
     }
 
     #[test]
     fn bursty_sender_smooth_receiver() {
-        let r = simulate(50.0, 2, 0.5, 0.0, 128, 600.0);
+        let r = simulate(50.0, 480, 0.5, 0.0, 128, 600.0);
         check("+50 ppm, 10 ms -> 2.67 ms", &r, 50.0);
     }
 }

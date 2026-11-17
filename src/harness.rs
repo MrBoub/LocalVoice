@@ -29,6 +29,7 @@ use crate::audio::sim::{Signal, SimBackend, SimDevice, RATE};
 use crate::crypto::Identity;
 use crate::engine::{Engine, EngineConfig, PairingUi, Snapshot};
 use crate::link::LinkStatus;
+use crate::protocol::FRAME_MS;
 
 // ---------------------------------------------------------------------------
 // Test signal
@@ -689,7 +690,7 @@ pub fn standard_scenarios(scale: f64) -> Vec<Scenario> {
                 seed: 42,
             },
             // Each lost packet may cost one (faded) dropout.
-            max_glitches: (secs * 200.0 * 0.005 * 3.0) as usize + 2,
+            max_glitches: (secs * (1000 / FRAME_MS) as f64 * 0.005 * 3.0) as usize + 2,
             ..base("netwerkjitter 2 ms + 0,5% verlies", std_a(), std_b(), 55.0)
         },
         Scenario {

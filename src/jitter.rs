@@ -1,15 +1,15 @@
 //! Jitter buffer: puts received frames back in sequence order and tells the
-//! playout side what to do for each 5 ms slot (play, conceal a loss, or wait).
+//! playout side what to do for each frame slot (play, conceal a loss, or wait).
 //!
 //! Fixed-size, allocation-free after construction, so it can live inside the
 //! realtime render thread.
 
-use crate::protocol::{Frame, FRAME_SAMPLES};
+use crate::protocol::{Frame, FRAME_MS, FRAME_SAMPLES};
 
-/// Slots in the reorder window: 64 x 5 ms = 320 ms. Far more than any LAN needs.
-pub const SLOTS: usize = 64;
-/// This many late packets in a row means the sender restarted its counter.
-const LATE_STREAK_RESET: u32 = 20;
+/// Slots in the reorder window: 320 ms. Far more than any LAN needs.
+pub const SLOTS: usize = 320 / FRAME_MS as usize;
+/// This many late packets in a row (100 ms) means the sender restarted its counter.
+const LATE_STREAK_RESET: u32 = 100 / FRAME_MS;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct JitterStats {

@@ -53,7 +53,7 @@
 
 use std::sync::atomic::{AtomicU32, Ordering};
 
-/// Length of one analysis frame (5 ms; the same as a network frame).
+/// Length of one analysis frame (5 ms, independent of the network frame).
 const FRAME_MS: u32 = 5;
 /// Frames per second (analysis frames are always 5 ms).
 const FRAMES_PER_SEC: f32 = (1000 / FRAME_MS) as f32;
