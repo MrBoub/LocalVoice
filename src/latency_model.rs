@@ -8,7 +8,7 @@
 //!
 //! ```text
 //!  mic clock ─► capture events (period, wake-up lateness, wireless bursts)
-//!            ─► 5 ms framing (same rule as the engine's capture callback)
+//!            ─► framing into FRAME_MS frames (as the engine's capture callback)
 //!            ─► network (delay + jitter, FIFO)
 //!            ─► Playout (the real jitter buffer, controller and resampler)
 //!            ─► render queue policy ([`render_request`]) ─► device clock
@@ -95,10 +95,12 @@ pub struct ModelReport {
     /// Mean device queue right after a render event (what the newest sample
     /// waits before it is played), ms.
     pub queue_ms: f64,
+    /// Counted after warm-up only. Stalled/skipped audio in ms (frames
+    /// times the frame length), so different frame sizes compare.
     pub underruns: u64,
     pub device_underruns: u64,
-    pub stalled: u64,
-    pub skipped: u64,
+    pub stalled_ms: f64,
+    pub skipped_ms: f64,
     pub concealed: u64,
     /// Final controller target and headroom, ms.
     pub target_ms: f64,
@@ -108,7 +110,7 @@ pub struct ModelReport {
 impl ModelReport {
     pub fn line(&self, name: &str) -> String {
         format!(
-            "{name:<44} lat p1/p50/p99 {:5.2}/{:5.2}/{:5.2} ms (gem {:5.2}) | zendwacht {:4.2} buffer {:4.2} (dal min {:4.2}) wachtrij {:4.2} | doel {:4.1} headroom {:4.1} | underruns {} dev {} stall {} skip {}",
+            "{name:<44} lat p1/p50/p99 {:5.2}/{:5.2}/{:5.2} ms (gem {:5.2}) | zendwacht {:4.2} buffer {:4.2} (dal min {:4.2}) wachtrij {:4.2} | doel {:4.1} headroom {:4.1} | underruns {} dev {} stall {:.0} ms skip {:.0} ms",
             self.lat_p1,
             self.lat_p50,
             self.lat_p99,
@@ -121,8 +123,8 @@ impl ModelReport {
             self.headroom_ms,
             self.underruns,
             self.device_underruns,
-            self.stalled,
-            self.skipped,
+            self.stalled_ms,
+            self.skipped_ms,
         )
     }
 }
@@ -180,6 +182,7 @@ pub fn run(c: &ModelCfg) -> ModelReport {
     let mut started = false;
     let (mut fill_sum, mut queue_sum, mut fill_n) = (0.0f64, 0.0f64, 0u64);
     let mut trough_min = usize::MAX;
+    let mut warm = None;
 
     let mut lats: Vec<f32> = Vec::with_capacity((c.seconds * rate) as usize);
     let mut prev_lat = f64::NAN;
@@ -259,6 +262,7 @@ pub fn run(c: &ModelCfg) -> ModelReport {
         }
         started |= p.stats.rendered > 0;
         if t >= c.warmup_s {
+            warm.get_or_insert((p.stats, device_underruns));
             fill_sum += p.fill() as f64;
             queue_sum += (written + k as u64).saturating_sub(played) as f64;
             fill_n += 1;
@@ -291,6 +295,7 @@ pub fn run(c: &ModelCfg) -> ModelReport {
             .unwrap_or(f32::NAN) as f64
     };
     let ms = |s: usize| s as f64 * 1000.0 / rate;
+    let (w, dev_w) = warm.unwrap_or((p.stats, device_underruns));
     ModelReport {
         lat_p50: pct(0.5),
         lat_p1: pct(0.01),
@@ -300,11 +305,11 @@ pub fn run(c: &ModelCfg) -> ModelReport {
         fill_ms: fill_sum / fill_n.max(1) as f64 * 1000.0 / rate,
         trough_min_ms: ms(trough_min),
         queue_ms: queue_sum / fill_n.max(1) as f64 * 1000.0 / rate,
-        underruns: p.stats.underruns,
-        device_underruns,
-        stalled: p.stats.stalled_frames,
-        skipped: p.stats.skipped_frames,
-        concealed: p.stats.concealed,
+        underruns: p.stats.underruns - w.underruns,
+        device_underruns: device_underruns - dev_w,
+        stalled_ms: ms((p.stats.stalled_frames - w.stalled_frames) as usize * FRAME_SAMPLES),
+        skipped_ms: ms((p.stats.skipped_frames - w.skipped_frames) as usize * FRAME_SAMPLES),
+        concealed: p.stats.concealed - w.concealed,
         target_ms: ms(p.stats.target),
         headroom_ms: ms(p.stats.headroom),
     }
@@ -342,8 +347,8 @@ pub fn run_seeds(c: &ModelCfg, seeds: u64) -> ModelReport {
         queue_ms: med(|r| r.queue_ms),
         underruns: sum(|r| r.underruns),
         device_underruns: sum(|r| r.device_underruns),
-        stalled: sum(|r| r.stalled),
-        skipped: sum(|r| r.skipped),
+        stalled_ms: runs.iter().map(|r| r.stalled_ms).sum(),
+        skipped_ms: runs.iter().map(|r| r.skipped_ms).sum(),
         concealed: sum(|r| r.concealed),
         target_ms: max(|r| r.target_ms),
         headroom_ms: max(|r| r.headroom_ms),
