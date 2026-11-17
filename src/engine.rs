@@ -743,6 +743,12 @@ impl NetThread {
     }
 
     fn run(mut self) {
+        // Received audio waits in the ring for the next render event; if a
+        // busy game delays this thread past that event, the packet is a
+        // whole render period late. Same scheduling class as the audio
+        // threads (spec "Threads": Net RX "hoog"). Best effort.
+        #[cfg(windows)]
+        let _mmcss = crate::audio::wasapi::MmcssGuard::pro_audio();
         let mut buf = [0u8; 2048];
         while !self.shared.stop.load(Ordering::Relaxed) {
             while let Ok(cmd) = self.cmds.try_recv() {
