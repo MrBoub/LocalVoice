@@ -14,7 +14,7 @@ Volledig ontwerp: [`spec-localvoice.md`](spec-localvoice.md).
 |---|---|---|
 | M0 | Skeleton + CI | ✅ |
 | M1 | Lokale loopback (WASAPI) | 🧪 klaar om te testen |
-| M2 | Twee pc's, jitterbuffer + drift | — |
+| M2 | Twee pc's, jitterbuffer + drift | 🧪 klaar om te testen |
 | M3 | Discovery + herstel | — |
 | M4 | Koppelen + versleuteling | — |
 | M5 | Tray, sneltoets, instellingen | — |
@@ -45,11 +45,33 @@ src/
   main.rs             entry point (dun)
   lib.rs              library-root
   protocol.rs         pakketformaat + audioconstanten
+  jitter.rs           jitterbuffer: volgorde, verlies, te laat, dubbel
+  playout.rs          resampler + drift-regelaar + verlies-maskering (3-uurs simulaties)
+  session.rs          M2: capture -> UDP -> playout -> headset (Windows)
   audio/
     convert.rs        apparaatformaat <-> mono i16 (platformonafhankelijk, getest)
     wasapi.rs         WASAPI capture/render, IAudioClient3, MMCSS (Windows)
     loopback.rs       M1-test: mic -> eigen headset met latency-statistieken
 ```
+
+## M2 testen (twee pc's)
+
+Er wordt **niets gekalibreerd**: buffer en klokcorrectie passen zich live aan elke headset-combinatie aan.
+
+1. Zoek het IP-adres van beide pc's (`ipconfig` → IPv4-adres, bv. `192.168.1.23`).
+2. **Eerst solo** (optioneel): `.\LocalVoice.exe --peer 127.0.0.1` → je hoort jezelf via het volledige netwerkpad.
+3. Start op pc A `.\LocalVoice.exe --peer <IP van B>` en op pc B `.\LocalVoice.exe --peer <IP van A>`.
+   De eerste keer vraagt de Windows-firewall toestemming → **Toestaan** (privénetwerk).
+4. Praat. Elke seconde verschijnt per pc een regel zoals:
+   ```
+   latency ~ 24.1 ms | buffer 11.8 ms (dal 12.0, doel 12.0) | klok  +37.2 ppm (totaal +36.9) | rx 200/s tx 200/s | underruns 0 verlies 0 laat 0 skips 0 resets 0
+   ```
+   - **latency**: geschatte vertraging van haar mond naar jouw oor (excl. ~1–3 ms hardware)
+   - **klok**: gemeten klokverschil tussen haar mic en jouw headset (typisch ±10–150 ppm); na ~10 s stabiel
+   - **underruns / verlies** die blijven oplopen = tikjes → stuur me de output
+5. Laat het minstens 30 minuten lopen (liefst tijdens het gamen) en stuur van beide pc's de kopregels + de laatste paar regels.
+
+Staat er `nog niets ontvangen`? Controleer het IP-adres en of de firewall LocalVoice toestaat (Windows-beveiliging → Firewall- en netwerkbeveiliging → Een app toestaan via de firewall).
 
 ## M1 testen (lokale loopback)
 

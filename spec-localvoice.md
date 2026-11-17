@@ -142,11 +142,12 @@ Control:     discovery, keepalive, pairing, session handshake (eigen thread)
 - Dezelfde regels voor shared en exclusive mode als bij capture. Upmix van mono naar het kanaalformaat van het apparaat.
 - Piepjes bij mute/unmute worden lokaal in de render-stream gemixt en dus niet verstuurd.
 
-**Jitterbuffer & drift-compensatie**
-- De doelvulling wordt **adaptief** bepaald op basis van de werkelijke apparaatperiodes: `doel = max(capture_period_remote, render_period_local) + 1 frame`. Typisch is dat 10–15 ms in shared mode en ~5 ms in exclusive mode.
-- **Adaptieve resampler** (`rubato`): een PI-regelaar stuurt de resample-ratio bij op basis van de buffervulling ten opzichte van het doel (begrensd op ±500 ppm). Zo vang je klokverschillen tussen de twee geluidskaarten op zonder dat je het hoort.
-- Noodrem: wijkt de vulling meer dan 3 frames af van het doel, dan wordt de buffer hard gereset met een crossfade.
-- **Pakketverlies:** het laatste frame wordt herhaald met een fade-out naar stilte (maximaal 2 frames). Daarna volgt stilte, met een crossfade bij herstel. Te late en dubbele pakketten worden weggegooid.
+**Jitterbuffer & drift-compensatie** (geen kalibratie en niets opgeslagen: werkt met elke combinatie van headsets en past zich live aan na een wissel)
+- De regelaar stuurt op het **dal**, de minimale vulling per venster van 0,5 s, en niet op de gemiddelde vulling. Het doel is `2 ms + min(capture-periode van de ander, eigen render-periode) + headroom`. De zender stuurt zijn capture-periode mee in elk audiopakket. De periodeterm dekt het "kruismoment" waarop een zender-burst en een render-event van volgorde wisselen. `headroom` groeit met de grootte van een eventuele underrun (netwerkjitter) en zakt daarna met 1 ms per 5 minuten.
+- **Resampler:** cubic Hermite (Catmull-Rom), ~2 samples vertraging, zonder allocaties. De ratio wordt bijgestuurd door een PI-regelaar (KP=4, KI=0,1: kritisch gedempt, ~10 s inregeltijd), begrensd op ±1000 ppm (±1,7 cent, onhoorbaar).
+- **Te veel buffer** (meer dan 5 ms boven het doel): hele frames overslaan, bij voorkeur op een stil moment.
+- **Pakketverlies:** het laatste frame wordt herhaald met een fade-out over 5 ms, daarna volgt stilte, met een fade-in van 1 ms bij herstel. Te late en dubbele pakketten worden weggegooid. Een underrun geeft stilte zonder opnieuw te bufferen, zodat de stream verdergaat waar hij was.
+- Gesimuleerd over 3 uur (±200 ppm, 10 ms↔10 ms en 5 ms↔2,67 ms, 1 ms jitter): 0 underruns, totale correctie gelijk aan de drift binnen ±1 ppm.
 
 ### Noise gate + slimme demping
 
@@ -271,7 +272,7 @@ Audio is in CI niet echt te testen. Daarom werken we in twee lagen:
 |---|---|
 | Taal | Rust (stable), target `x86_64-pc-windows-msvc` |
 | Audio | `wasapi` crate, of direct `windows` crate voor IAudioClient3 en AudioClientProperties als `wasapi` die niet aanbiedt |
-| Resampling | `rubato` |
+| Resampling | eigen cubic Hermite (zie D24) |
 | Ringbuffers | `rtrb` (lock-free SPSC) |
 | Crypto | `snow` (Noise XX/KK, 25519, ChaChaPoly, BLAKE2s) |
 | Tray / hotkey | `tray-icon`, `global-hotkey` |
@@ -309,6 +310,9 @@ Audio is in CI niet echt te testen. Daarom werken we in twee lagen:
 | D21 | Mute-feedback | Kort lokaal piepje bij mute en unmute. Alleen `RegisterHotKey` | Het tray-icoon is onzichtbaar in fullscreen. Een low-level hook botst met anti-cheat en UIPI | Red Team | 2026-11-17 |
 | D22 | Ruisvloer | Continu en langzaam bijhouden in plaats van eenmalig kalibreren | Praten tijdens het opstarten zou de drempel anders de hele sessie verkeerd zetten | Red Team | 2026-11-17 |
 | D23 | Build | Native build op GitHub Actions `windows-latest` (msvc). Code-signing voorlopig niet | Vermijdt eigenaardigheden van de cross-linker. De SmartScreen-waarschuwing wordt uitgelegd in de README | Red Team | 2026-11-17 |
+| D24 | Resampler | Eigen cubic-Hermite-resampler in plaats van `rubato` | Continu variabele ratio zonder allocaties of extra blokvertraging, ~2 samples latency. Voor spraak ruim voldoende kwaliteit | Interview | 2026-11-17 |
+| D25 | Buffer-doel | Regelen op de dal-vulling met doel `2 ms + min(periode ander, eigen periode) + adaptieve headroom`. De zender stuurt zijn capture-periode mee | Geen kalibratie per headset nodig (eis van de gebruiker: verschillende headsets). De simulatie liet zien dat een vast doel van 2 ms bij gelijke periodes (10↔10 ms) elke ~50 s een underrun gaf | Interview | 2026-11-17 |
+| D26 | Verzenden | Direct vanuit de capture-thread (blocking UDP-send) in plaats van een aparte TX-thread | Een send op LAN kost ≈ 10 µs, een extra thread voegt alleen een wachtrij-hop toe. De gekloonde socket mag niet non-blocking zijn, want hij deelt de OS-socket met RX | Interview | 2026-11-17 |
 
 ---
 
