@@ -217,21 +217,36 @@ impl Playout {
         s * self.gain
     }
 
+    /// Pops the next frame into `self.frame`. While a skip is pending, frames
+    /// are dropped only if they are silent themselves and follow a silent
+    /// frame, so removing them is inaudible (forced after SKIP_MAX_WAIT).
+    fn pop_skipping(&mut self) -> Pop {
+        loop {
+            let r = self.jb.pop(&mut self.frame);
+            if r == Pop::Audio && self.skip_pending > 0 && self.jb.queued_frames() > 1 {
+                let peak = self
+                    .frame
+                    .iter()
+                    .map(|s| s.saturating_abs())
+                    .max()
+                    .unwrap_or(0);
+                let forced = self.skip_wait >= SKIP_MAX_WAIT;
+                if forced || (self.last_peak < QUIET_PEAK && peak < QUIET_PEAK) {
+                    self.skip_pending -= 1;
+                    self.stats.skipped_frames += 1;
+                    if self.skip_pending == 0 {
+                        self.skip_wait = 0;
+                    }
+                    continue;
+                }
+            }
+            return r;
+        }
+    }
+
     fn fetch_frame(&mut self) {
         self.pos = 0;
-        if self.skip_pending > 0
-            && (self.last_peak < QUIET_PEAK || self.skip_wait >= SKIP_MAX_WAIT)
-            && self.jb.queued_frames() > self.skip_pending + 1
-        {
-            let mut scratch = [0i16; FRAME_SAMPLES];
-            for _ in 0..self.skip_pending {
-                self.jb.pop(&mut scratch);
-            }
-            self.stats.skipped_frames += self.skip_pending as u64;
-            self.skip_pending = 0;
-            self.skip_wait = 0;
-        }
-        match self.jb.pop(&mut self.frame) {
+        match self.pop_skipping() {
             Pop::Audio => {
                 if self.in_underrun {
                     // We had to play silence: keep that much more in reserve.

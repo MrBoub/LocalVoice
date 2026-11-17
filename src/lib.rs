@@ -3,6 +3,7 @@
 
 pub mod audio;
 pub mod crypto;
+pub mod engine;
 pub mod gate;
 pub mod harness;
 pub mod jitter;

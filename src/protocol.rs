@@ -248,6 +248,42 @@ impl Beacon {
     }
 }
 
+/// Plaintext of an encrypted audio packet (M4+):
+/// `seq u64 LE | capture_period u16 LE | FRAME_SAMPLES x i16 LE`.
+///
+/// The audio sequence number lives *inside* the ciphertext: the header
+/// `counter` is the AEAD nonce and is shared with keepalives, so it has gaps
+/// from the jitter buffer's point of view.
+pub const AUDIO_PLAIN_LEN: usize = 8 + AUDIO_PAYLOAD_LEN;
+/// Plaintext of an encrypted control packet: one opcode byte.
+pub const CONTROL_PLAIN_LEN: usize = 1;
+pub const CONTROL_KEEPALIVE: u8 = 0x01;
+
+pub fn encode_audio_plain(
+    seq: u64,
+    capture_period: u16,
+    frame: &Frame,
+    out: &mut [u8; AUDIO_PLAIN_LEN],
+) {
+    out[..8].copy_from_slice(&seq.to_le_bytes());
+    out[8..10].copy_from_slice(&capture_period.to_le_bytes());
+    for (dst, s) in out[10..].chunks_exact_mut(2).zip(frame.iter()) {
+        dst.copy_from_slice(&s.to_le_bytes());
+    }
+}
+
+/// Returns `(seq, capture_period)`; `None` unless `plain` has exactly the
+/// audio length (the header type byte is not authenticated, so the length
+/// is the real type check).
+pub fn decode_audio_plain(plain: &[u8], frame: &mut Frame) -> Option<(u64, u16)> {
+    if plain.len() != AUDIO_PLAIN_LEN {
+        return None;
+    }
+    let seq = u64::from_le_bytes(plain[..8].try_into().ok()?);
+    let period = decode_audio(&plain[8..], frame)?;
+    Some((seq, period))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -382,6 +418,24 @@ mod tests {
         assert_eq!(decode_audio(payload, &mut back), Some(480));
         assert_eq!(back, frame);
         assert_eq!(decode_audio(&payload[1..], &mut back), None);
+    }
+
+    #[test]
+    fn audio_plain_roundtrip() {
+        let mut frame = [0i16; FRAME_SAMPLES];
+        frame[7] = -1234;
+        let mut buf = [0u8; AUDIO_PLAIN_LEN];
+        encode_audio_plain(u64::MAX - 3, 128, &frame, &mut buf);
+        let mut back = [0i16; FRAME_SAMPLES];
+        assert_eq!(
+            decode_audio_plain(&buf, &mut back),
+            Some((u64::MAX - 3, 128))
+        );
+        assert_eq!(back, frame);
+        assert_eq!(
+            decode_audio_plain(&buf[..CONTROL_PLAIN_LEN], &mut back),
+            None
+        );
     }
 
     #[test]
