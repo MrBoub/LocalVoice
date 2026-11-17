@@ -789,6 +789,13 @@ impl Endpoint {
         };
         let late = self.late_write_hns > 0 && self.mode == ShareMode::Shared;
         let mut late_wakes = 0u64;
+        // Adaptive delay (latency model, N4): a miss moves the write 0.5 ms
+        // earlier (never below 1 ms after the event); 2000 clean passes in a
+        // row move it 0.1 ms back towards the configured optimum. Keeps the
+        // ~7 ms gain on a quiet PC and stays safe under gaming DPC spikes.
+        let mut delay_hns = self.late_write_hns;
+        let mut min_delay_hns = self.late_write_hns;
+        let mut clean_passes = 0u32;
 
         // Pre-roll one period of silence so the first event has something to play.
         unsafe {
@@ -813,7 +820,7 @@ impl Endpoint {
                 // the next wait lines up with the engine again.
                 let before = unsafe { self.client.GetCurrentPadding()? };
                 if let Some(t) = &self.late_timer {
-                    super::nova_win::arm_timer(t, self.late_write_hns);
+                    super::nova_win::arm_timer(t, delay_hns);
                     unsafe { WaitForSingleObject(t.0, 50) };
                 }
                 late_wakes += 1;
@@ -821,6 +828,15 @@ impl Endpoint {
                 if after < before {
                     self.late_misses.fetch_add(1, Ordering::Relaxed);
                     unsafe { WaitForSingleObject(self.event.0, 0) };
+                    delay_hns = (delay_hns - 5_000).max(10_000);
+                    min_delay_hns = min_delay_hns.min(delay_hns);
+                    clean_passes = 0;
+                } else {
+                    clean_passes += 1;
+                    if clean_passes >= 2000 {
+                        clean_passes = 0;
+                        delay_hns = (delay_hns + 1_000).min(self.late_write_hns);
+                    }
                 }
             }
             let (padding, room) = if exclusive {
@@ -868,8 +884,10 @@ impl Endpoint {
         if late {
             // After the realtime loop: logging is fine here.
             crate::logfile::line(format!(
-                "[nova] laat schrijven ({:.1} ms na event): {} van {} rondes te laat",
+                "[nova] laat schrijven (start {:.1} ms na event, eind {:.1} ms, laagst {:.1} ms): {} van {} rondes te laat",
                 self.late_write_hns as f64 / 10_000.0,
+                delay_hns as f64 / 10_000.0,
+                min_delay_hns as f64 / 10_000.0,
                 self.late_misses.load(Ordering::Relaxed),
                 late_wakes,
             ));
