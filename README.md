@@ -13,7 +13,7 @@ Volledig ontwerp: [`spec-localvoice.md`](spec-localvoice.md).
 | Milestone | Wat | Status |
 |---|---|---|
 | M0 | Skeleton + CI | ✅ |
-| M1 | Lokale loopback (WASAPI) | ⏳ |
+| M1 | Lokale loopback (WASAPI) | 🧪 klaar om te testen |
 | M2 | Twee pc's, jitterbuffer + drift | — |
 | M3 | Discovery + herstel | — |
 | M4 | Koppelen + versleuteling | — |
@@ -42,7 +42,28 @@ Resultaat: `target/release/LocalVoice.exe`. Vereist Rust stable (msvc-toolchain 
 
 ```
 src/
-  main.rs       entry point (dun)
-  lib.rs        library-root
-  protocol.rs   pakketformaat + audioconstanten
+  main.rs             entry point (dun)
+  lib.rs              library-root
+  protocol.rs         pakketformaat + audioconstanten
+  audio/
+    convert.rs        apparaatformaat <-> mono i16 (platformonafhankelijk, getest)
+    wasapi.rs         WASAPI capture/render, IAudioClient3, MMCSS (Windows)
+    loopback.rs       M1-test: mic -> eigen headset met latency-statistieken
 ```
+
+## M1 testen (lokale loopback)
+
+1. Download `LocalVoice.exe` uit de laatste CI-run (zie hierboven).
+2. Zet je headset als **standaardapparaat** in Windows (zowel microfoon als uitvoer). Gebruik een headset, géén speakers (rondzingen!).
+3. Open een terminal in de map met de exe en start:
+   ```
+   .\LocalVoice.exe --loopback
+   ```
+4. Praat: je hoort jezelf. Elke seconde verschijnt een regel zoals:
+   ```
+   latency ~ 21.3 ms  (capture 10.0 + ring  0.4 + render 10.9)  underruns 0  overruns 0  ring-vol 0
+   ```
+5. Laat het ~5 minuten lopen en stuur me de output (begin + laatste regels). Let op:
+   - **latency**: doel ≤ 15 ms (M1-criterium); realistisch 10–25 ms afhankelijk van de driver
+   - **underruns/overruns** die blijven oplopen = tikjes of klokdrift (dat lossen we in M2 op)
+   - De kopregels laten zien of je headset de **IAudioClient3 low-latency**-modus ondersteunt
