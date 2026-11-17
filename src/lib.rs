@@ -19,6 +19,7 @@ pub mod platform;
 pub mod playout;
 pub mod protocol;
 pub mod remote;
+pub mod roundtrip;
 #[cfg(windows)]
 pub mod ui;
 pub mod ui_model;
