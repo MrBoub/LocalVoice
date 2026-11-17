@@ -7,14 +7,20 @@
 //! * Otherwise → classic `Initialize` with AUTOCONVERTPCM so Windows resamples
 //!   to 48 kHz for us (default period, usually 10 ms).
 //! * Stream category GameChat so Windows does not duck game audio (D13).
+//! * Exclusive mode ("Lage-latency modus", D4) via [`Endpoint::open_default_with`]
+//!   with [`ShareMode::Exclusive`]; see `Endpoint::open_exclusive`.
+//!
+//! Errors keep their WASAPI HRESULT. Use [`is_device_invalidated`] to detect
+//! an unplugged/changed device (reopen the stream) and
+//! [`exclusive_unavailable`] to decide on the shared-mode fallback.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::thread;
 
-use windows::core::{w, Result, GUID};
+use windows::core::{w, Interface, Result, GUID};
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
-use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{CloseHandle, E_INVALIDARG, HANDLE, S_OK, WAIT_OBJECT_0};
 use windows::Win32::Media::Audio::*;
 use windows::Win32::Media::KernelStreaming::{KSDATAFORMAT_SUBTYPE_PCM, WAVE_FORMAT_EXTENSIBLE};
 use windows::Win32::Media::Multimedia::{KSDATAFORMAT_SUBTYPE_IEEE_FLOAT, WAVE_FORMAT_IEEE_FLOAT};
@@ -28,6 +34,8 @@ use windows::Win32::System::Threading::{
 };
 
 use super::convert::{DeviceFormat, SampleFormat};
+use super::exclusive::{aligned_period_hns, channel_mask, FormatCandidate, EXCLUSIVE_CANDIDATES};
+pub use super::exclusive::{ExclusiveUnavailable, ShareMode};
 
 pub const INTERNAL_RATE: u32 = 48_000;
 
@@ -105,6 +113,97 @@ pub struct Endpoint {
     client: IAudioClient,
     event: EventHandle,
     pub info: EndpointInfo,
+    /// Share mode this endpoint was opened in. In exclusive mode
+    /// `info.low_latency` is also true and `info.period_frames ==
+    /// info.buffer_frames` (one event = one full buffer).
+    pub mode: ShareMode,
+    /// `IMMDevice::GetId` of the opened device, to compare with the device
+    /// ids in `platform::device_notify::DeviceEvent`.
+    pub device_id: String,
+}
+
+/// True when `e` means the endpoint is gone or was reconfigured
+/// (`AUDCLNT_E_DEVICE_INVALIDATED`, e.g. headset unplugged, or
+/// `AUDCLNT_E_RESOURCES_INVALIDATED`). The stream is dead: drop the
+/// [`Endpoint`] and open the (new) default device again (spec: at most 1x/s).
+/// See <https://learn.microsoft.com/windows/win32/coreaudio/recovering-from-an-invalid-device-error>.
+pub fn is_device_invalidated(e: &windows::core::Error) -> bool {
+    let c = e.code();
+    c == AUDCLNT_E_DEVICE_INVALIDATED || c == AUDCLNT_E_RESOURCES_INVALIDATED
+}
+
+/// Classifies an error from `open_default_with(_, ShareMode::Exclusive)`:
+/// `Some(reason)` means "fall back to shared mode and show `reason.notice()`";
+/// `None` means some other failure (e.g. no device at all), which shared mode
+/// will most likely hit too.
+pub fn exclusive_unavailable(e: &windows::core::Error) -> Option<ExclusiveUnavailable> {
+    let c = e.code();
+    if c == AUDCLNT_E_DEVICE_IN_USE {
+        Some(ExclusiveUnavailable::DeviceInUse)
+    } else if c == AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED {
+        Some(ExclusiveUnavailable::NotAllowed)
+    } else if c == AUDCLNT_E_UNSUPPORTED_FORMAT
+        || c == AUDCLNT_E_BUFFER_SIZE_ERROR
+        || c == AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED
+        || c == AUDCLNT_E_INVALID_DEVICE_PERIOD
+        || c == AUDCLNT_E_ENDPOINT_CREATE_FAILED
+        || c == E_INVALIDARG
+    {
+        Some(ExclusiveUnavailable::UnsupportedFormat)
+    } else {
+        None
+    }
+}
+
+fn device_id(device: &IMMDevice) -> Result<String> {
+    unsafe {
+        let p = device.GetId()?;
+        let id = p.to_string().unwrap_or_default();
+        CoTaskMemFree(Some(p.0 as *const _));
+        Ok(id)
+    }
+}
+
+/// WAVEFORMATEXTENSIBLE for an exclusive-mode candidate at `rate`.
+fn candidate_format(c: FormatCandidate, rate: u32) -> WAVEFORMATEXTENSIBLE {
+    let block = c.channels * c.container_bits() / 8;
+    WAVEFORMATEXTENSIBLE {
+        Format: WAVEFORMATEX {
+            wFormatTag: WAVE_FORMAT_EXTENSIBLE as u16,
+            nChannels: c.channels,
+            nSamplesPerSec: rate,
+            nAvgBytesPerSec: rate * block as u32,
+            nBlockAlign: block,
+            wBitsPerSample: c.container_bits(),
+            cbSize: (std::mem::size_of::<WAVEFORMATEXTENSIBLE>()
+                - std::mem::size_of::<WAVEFORMATEX>()) as u16,
+        },
+        Samples: WAVEFORMATEXTENSIBLE_0 {
+            wValidBitsPerSample: c.valid_bits,
+        },
+        dwChannelMask: channel_mask(c.channels),
+        SubFormat: if c.is_float() {
+            KSDATAFORMAT_SUBTYPE_IEEE_FLOAT
+        } else {
+            KSDATAFORMAT_SUBTYPE_PCM
+        },
+    }
+}
+
+/// Activates a fresh IAudioClient on `device` and (best effort) tags it as
+/// GameChat. `SetClientProperties` must precede `Initialize`.
+unsafe fn activate_exclusive_client(device: &IMMDevice) -> Result<IAudioClient> {
+    let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
+    if let Ok(c2) = client.cast::<IAudioClient2>() {
+        let props = AudioClientProperties {
+            cbSize: std::mem::size_of::<AudioClientProperties>() as u32,
+            bIsOffload: false.into(),
+            eCategory: AudioCategory_GameChat,
+            Options: AUDCLNT_STREAMOPTIONS_NONE,
+        };
+        let _ = c2.SetClientProperties(&props);
+    }
+    Ok(client)
 }
 
 fn friendly_name(device: &IMMDevice) -> Result<String> {
@@ -176,9 +275,19 @@ fn unsupported(what: &str) -> windows::core::Error {
 }
 
 impl Endpoint {
-    /// Opens the Windows default device (role eConsole) for `dir`.
-    /// Must be called on a thread that holds a [`ComGuard`].
+    /// Opens the Windows default device (role eConsole) for `dir` in shared
+    /// mode. Must be called on a thread that holds a [`ComGuard`].
     pub fn open_default(dir: Direction) -> Result<Self> {
+        Self::open_default_with(dir, ShareMode::Shared)
+    }
+
+    /// Opens the Windows default device (role eConsole) for `dir` in `mode`.
+    /// Must be called on a thread that holds a [`ComGuard`].
+    ///
+    /// For [`ShareMode::Exclusive`] there is no automatic fallback: on error,
+    /// call [`exclusive_unavailable`]; if it returns `Some`, open again with
+    /// [`ShareMode::Shared`] and show the notice.
+    pub fn open_default_with(dir: Direction, mode: ShareMode) -> Result<Self> {
         unsafe {
             let enumerator: IMMDeviceEnumerator =
                 CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
@@ -188,6 +297,10 @@ impl Endpoint {
             };
             let device = enumerator.GetDefaultAudioEndpoint(flow, eConsole)?;
             let name = friendly_name(&device).unwrap_or_else(|_| "<onbekend>".into());
+            let device_id = device_id(&device).unwrap_or_default();
+            if mode == ShareMode::Exclusive {
+                return Self::open_exclusive(&device, name, device_id);
+            }
 
             let client3: IAudioClient3 = device.Activate(CLSCTX_ALL, None)?;
             let props = AudioClientProperties {
@@ -218,8 +331,90 @@ impl Endpoint {
                     buffer_frames,
                     low_latency,
                 },
+                mode: ShareMode::Shared,
+                device_id,
             })
         }
+    }
+
+    /// Exclusive, event-driven stream at the device's minimum period.
+    ///
+    /// Follows <https://learn.microsoft.com/windows/win32/coreaudio/exclusive-mode-streams>
+    /// and the `Initialize` remarks
+    /// (<https://learn.microsoft.com/windows/win32/api/audioclient/nf-audioclient-iaudioclient-initialize>):
+    /// 1. pick the first of [`EXCLUSIVE_CANDIDATES`] (48 kHz) for which
+    ///    `IsFormatSupported(EXCLUSIVE)` returns `S_OK` (exclusive mode has
+    ///    no "closest match");
+    /// 2. `Initialize(EXCLUSIVE, EVENTCALLBACK, min, min)` with the minimum
+    ///    device period: event-driven exclusive requires buffer duration ==
+    ///    periodicity;
+    /// 3. on `AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED`: read the aligned size with
+    ///    `GetBufferSize`, release the client, activate a new one and
+    ///    initialise it with `aligned_period_hns(frames)`.
+    ///
+    /// Errors keep their HRESULT (`AUDCLNT_E_DEVICE_IN_USE`,
+    /// `AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED`, `AUDCLNT_E_UNSUPPORTED_FORMAT`,
+    /// ...); classify them with [`exclusive_unavailable`].
+    unsafe fn open_exclusive(device: &IMMDevice, name: String, device_id: String) -> Result<Self> {
+        let mut client = activate_exclusive_client(device)?;
+
+        let mut min_hns = 0i64;
+        client.GetDevicePeriod(None, Some(&mut min_hns))?;
+
+        let (candidate, wfx) = EXCLUSIVE_CANDIDATES
+            .iter()
+            .map(|&c| (c, candidate_format(c, INTERNAL_RATE)))
+            .find(|(_, wfx)| {
+                client.IsFormatSupported(AUDCLNT_SHAREMODE_EXCLUSIVE, &wfx.Format, None) == S_OK
+            })
+            .ok_or_else(|| unsupported("geen 48 kHz exclusive-formaat"))?;
+
+        let init = |client: &IAudioClient, hns: i64| {
+            client.Initialize(
+                AUDCLNT_SHAREMODE_EXCLUSIVE,
+                AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                hns,
+                hns,
+                &wfx.Format,
+                None,
+            )
+        };
+        match init(&client, min_hns) {
+            Ok(()) => {}
+            Err(e) if e.code() == AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED => {
+                // GetBufferSize returns the next-highest aligned size even
+                // though Initialize failed; the client itself is unusable.
+                let frames = client.GetBufferSize()?;
+                drop(client);
+                client = activate_exclusive_client(device)?;
+                init(&client, aligned_period_hns(frames, INTERNAL_RATE))?;
+            }
+            Err(e) => return Err(e),
+        }
+
+        let event = EventHandle(CreateEventW(None, false, false, None)?);
+        client.SetEventHandle(event.0)?;
+        // Event-driven exclusive: GetBufferSize is the size of one of the two
+        // ping-pong buffers, i.e. exactly one period.
+        let buffer_frames = client.GetBufferSize()?;
+
+        Ok(Endpoint {
+            client,
+            event,
+            info: EndpointInfo {
+                name,
+                format: DeviceFormat {
+                    sample_rate: INTERNAL_RATE,
+                    channels: candidate.channels,
+                    sample: candidate.sample,
+                },
+                period_frames: buffer_frames,
+                buffer_frames,
+                low_latency: true,
+            },
+            mode: ShareMode::Exclusive,
+            device_id,
+        })
     }
 
     unsafe fn init(
@@ -264,7 +459,9 @@ impl Endpoint {
     }
 
     /// Event-driven capture loop. `on_audio` receives mono i16 chunks.
-    /// Runs until `stop` is set or a WASAPI error occurs.
+    /// Runs until `stop` is set or a WASAPI error occurs. When the device
+    /// disappears the returned error satisfies [`is_device_invalidated`]
+    /// (also while no events arrive: a timeout polls the padding).
     pub fn run_capture(&self, stop: &AtomicBool, mut on_audio: impl FnMut(&[i16])) -> Result<()> {
         let capture: IAudioCaptureClient = unsafe { self.client.GetService()? };
         let fmt = self.info.format;
@@ -275,6 +472,9 @@ impl Endpoint {
         unsafe { self.client.Start()? };
         while !stop.load(Ordering::Relaxed) {
             if !self.wait() {
+                // No event for 200 ms: an unplugged device stops signalling,
+                // so poke it to surface AUDCLNT_E_DEVICE_INVALIDATED.
+                unsafe { self.client.GetCurrentPadding()? };
                 continue;
             }
             loop {
@@ -306,6 +506,17 @@ impl Endpoint {
     /// queued in the device (`padding`). It returns how many frames of `out` it
     /// filled; only those are submitted. Returning fewer than the room is
     /// normal: it keeps latency low instead of padding the device with silence.
+    ///
+    /// **Exclusive mode** ([`ShareMode::Exclusive`]): event-driven exclusive
+    /// render is a ping-pong buffer and every event must deliver exactly
+    /// `buffer_frames` (= `period_frames`); `GetCurrentPadding` is not used
+    /// for sizing. `fill` is therefore always called with
+    /// `out.len() == buffer_frames` and `padding == 0`; if it returns fewer
+    /// frames, the rest of the period is submitted as silence (an audible
+    /// gap, so fill everything you can).
+    ///
+    /// Returns an error satisfying [`is_device_invalidated`] when the device
+    /// disappears.
     pub fn run_render(
         &self,
         stop: &AtomicBool,
@@ -324,13 +535,24 @@ impl Endpoint {
             render.ReleaseBuffer(pre, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)?;
             self.client.Start()?;
         }
+        let exclusive = self.mode == ShareMode::Exclusive;
         while !stop.load(Ordering::Relaxed) {
             if !self.wait() {
+                // See run_capture: surfaces AUDCLNT_E_DEVICE_INVALIDATED.
+                unsafe { self.client.GetCurrentPadding()? };
                 continue;
             }
-            let padding = unsafe { self.client.GetCurrentPadding()? };
-            let room = (total - padding) as usize;
-            let n = fill(&mut mono[..room], padding).min(room);
+            let (padding, room) = if exclusive {
+                (0, total as usize)
+            } else {
+                let padding = unsafe { self.client.GetCurrentPadding()? };
+                (padding, (total - padding) as usize)
+            };
+            let mut n = fill(&mut mono[..room], padding).min(room);
+            if exclusive {
+                mono[n..room].fill(0);
+                n = room;
+            }
             if n == 0 {
                 continue;
             }

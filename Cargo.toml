@@ -35,7 +35,22 @@ features = [
     "Win32_System_Variant",
     "Win32_UI_Shell_PropertiesSystem",
     "Win32_Devices_FunctionDiscovery",
+    # platform/ (M7/M8): firewall, autostart, single instance, power/network.
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_NetworkListManager",
+    "Win32_Networking_WinSock",
+    "Win32_System_Power",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
 ]
+
+# `#[windows::core::implement]` expands to `::windows_core::...` paths, so the
+# crate must be a direct dependency (same version the `windows` crate uses).
+[target.'cfg(windows)'.dependencies]
+windows-core = "0.62"
 
 # The 3-hour drift simulations need optimised code to run in seconds.
 [profile.test]

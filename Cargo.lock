@@ -223,6 +223,7 @@ dependencies = [
  "rtrb",
  "snow",
  "windows",
+ "windows-core",
  "x25519-dalek",
  "zeroize",
 ]

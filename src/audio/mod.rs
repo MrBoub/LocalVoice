@@ -2,6 +2,7 @@
 
 pub mod backend;
 pub mod convert;
+pub mod exclusive;
 pub mod sim;
 
 #[cfg(windows)]
