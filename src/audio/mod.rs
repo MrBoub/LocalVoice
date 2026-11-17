@@ -3,6 +3,8 @@
 pub mod backend;
 pub mod convert;
 pub mod exclusive;
+pub mod nova;
+pub mod resample;
 pub mod sim;
 
 #[cfg(windows)]

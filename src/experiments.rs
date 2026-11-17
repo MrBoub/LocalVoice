@@ -17,10 +17,34 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Experiments {
-    /// Placeholder so the table is never empty in the UI code paths; has no
-    /// effect. (Real experiments are added by the night run.)
-    #[serde(skip)]
-    _reserved: (),
+    // --- N3 Nova 5 ---
+    // Device-opening variants for the Arctis Nova 5 (PC2), see
+    // `audio::nova` / `audio::nova_win` and the N3 report. Unproven: test on
+    // PC2. The exclusive variants only act when "Lage-latency modus" is on
+    // and the standard exclusive attempt failed.
+    /// Log a full capability report (formats x modes -> HRESULT) of every
+    /// endpoint before it is opened.
+    pub nova_diagnose: bool,
+    /// Exclusive fallback: every format variant (PCM/EXTENSIBLE, channel
+    /// masks, 16/24/32-bit, float, 1/2 ch, 44.1/48/96/32/16 kHz with our own
+    /// resampling) and a retry without the GameChat category.
+    pub nova_excl_sweep: bool,
+    /// Exclusive fallback: larger periods (4..10 ms, default) when the
+    /// minimum period is refused; UAC1 oversize-buffer correction.
+    pub nova_excl_period_ladder: bool,
+    /// Exclusive fallback: timer-driven (push) mode instead of event-driven.
+    pub nova_excl_polling: bool,
+    /// Shared mode: query the engine period per format and open in the one
+    /// with the smallest period.
+    pub nova_shared_format_sweep: bool,
+    /// Shared mode: AUDCLNT_STREAMOPTIONS_RAW (bypass audio effects/APOs).
+    pub nova_shared_raw: bool,
+    /// Shared-mode render: write just before the engine's next pass instead
+    /// of right after its event (~7 ms fresher audio at a 10 ms period).
+    pub nova_shared_late_write: bool,
+    /// Open the real headset endpoint instead of a SteelSeries Sonar (or
+    /// other virtual) endpoint.
+    pub nova_avoid_virtual: bool,
 }
 
 /// UI description of one experiment.
@@ -36,7 +60,98 @@ pub struct ExperimentInfo {
 }
 
 /// All experiments, in display order.
-pub const LIST: &[ExperimentInfo] = &[];
+pub const LIST: &[ExperimentInfo] = &[
+    // --- N3 Nova 5 ---
+    ExperimentInfo {
+        key: "nova_diagnose",
+        label: "Nova 5: apparaatrapport in het log",
+        description: "Onbewezen — test op PC2. Schrijft bij elke (her)start van de audio een volledig \
+            rapport van de microfoon en de uitvoer in localvoice.log (regels \"[diag]\"): naam, \
+            adapter, Sonar/virtueel, mix- en apparaatformaat, perioden, RAW-ondersteuning, en per \
+            formaat (44,1/48/96 kHz, 1/2 kanalen, 16/24/32-bit, float, PCM/EXTENSIBLE) wat de driver \
+            in exclusive en gedeelde modus antwoordt, plus echte Initialize-proeven. Risico: het \
+            openen duurt ~1 s langer en andere apps op dat apparaat kunnen heel even haperen.",
+        get: |e| e.nova_diagnose,
+        set: |e, v| e.nova_diagnose = v,
+    },
+    ExperimentInfo {
+        key: "nova_excl_sweep",
+        label: "Nova 5: exclusive, alle formaten",
+        description: "Onbewezen — test op PC2. Alleen met Lage-latency modus aan en alleen als de \
+            normale exclusive-poging mislukt: probeert elk formaat (PCM en EXTENSIBLE, andere \
+            kanaalmaskers, 16/24/32-bit, float, mono/stereo, 48/96/44,1/32/16 kHz met eigen \
+            omzetting naar 48 kHz) en een poging zonder GameChat-categorie. Het log toont per \
+            formaat het antwoord van de driver. Risico: exclusive neemt het hele apparaat; game- en \
+            Discord-geluid op die uitgang valt weg. Bij een andere samplerate iets meer CPU.",
+        get: |e| e.nova_excl_sweep,
+        set: |e, v| e.nova_excl_sweep = v,
+    },
+    ExperimentInfo {
+        key: "nova_excl_period_ladder",
+        label: "Nova 5: exclusive, grotere perioden",
+        description: "Onbewezen — test op PC2. Alleen met Lage-latency modus aan en als exclusive op \
+            de kleinste periode mislukt: probeert 4, 5, 6, 8 en 10 ms en de standaardperiode, en \
+            corrigeert een te grote buffer (USB Audio 1.0-apparaten krijgen soms 8x de periode). \
+            Exclusive op 10 ms is nog altijd ~5 ms sneller dan gedeeld op 10 ms. Risico: exclusive \
+            neemt het hele apparaat; ander geluid op die uitgang valt weg.",
+        get: |e| e.nova_excl_period_ladder,
+        set: |e, v| e.nova_excl_period_ladder = v,
+    },
+    ExperimentInfo {
+        key: "nova_excl_polling",
+        label: "Nova 5: exclusive met timer (polling)",
+        description: "Onbewezen — test op PC2. Alleen met Lage-latency modus aan en als exclusive met \
+            events mislukt: opent exclusive zonder event-callback en vult de buffer op een eigen \
+            timer (elke halve periode), zoals PortAudio/Reaper dat kunnen. Risico: sommige \
+            USB-drivers haperen in deze modus (tikjes); ander geluid op die uitgang valt weg.",
+        get: |e| e.nova_excl_polling,
+        set: |e, v| e.nova_excl_polling = v,
+    },
+    ExperimentInfo {
+        key: "nova_shared_format_sweep",
+        label: "Nova 5: gedeeld, kleinste periode per formaat",
+        description: "Onbewezen — test op PC2. In gedeelde modus vraagt LocalVoice de toegestane \
+            engine-perioden op voor meerdere formaten (mixformaat, apparaatformaat, 16-bit, float, \
+            mono/stereo) en opent in het formaat met de kleinste periode. Het log toont alle \
+            perioden. Waarschijnlijk is alles 10 ms (USB Audio 1.0-driver); dan verandert er niets. \
+            Risico: laag.",
+        get: |e| e.nova_shared_format_sweep,
+        set: |e, v| e.nova_shared_format_sweep = v,
+    },
+    ExperimentInfo {
+        key: "nova_shared_raw",
+        label: "Nova 5: gedeeld in RAW-modus",
+        description: "Onbewezen — test op PC2. Opent gedeelde streams met AUDCLNT_STREAMOPTIONS_RAW: \
+            Windows slaat de geluidseffecten (APO's, bijv. van SteelSeries of Windows) over. Kan de \
+            latency met de verwerkingstijd van die effecten verlagen en soms een kleinere periode \
+            geven. Het log meldt of het apparaat RAW ondersteunt. Risico: geen equalizer/surround \
+            van de driver op dit geluid; bij weigering valt het terug op normaal.",
+        get: |e| e.nova_shared_raw,
+        set: |e, v| e.nova_shared_raw = v,
+    },
+    ExperimentInfo {
+        key: "nova_shared_late_write",
+        label: "Nova 5: gedeeld, laat schrijven",
+        description: "Onbewezen — test op PC2. In gedeelde modus (periode ≥ 5 ms) schrijft LocalVoice \
+            het geluid niet direct na het signaal van Windows, maar 3 ms vóór de volgende ronde van \
+            de audio-engine. Bij 10 ms scheelt dat ~7 ms vertraging naar de koptelefoon. Risico: \
+            wordt de thread te laat wakker, dan hapert het geluid (tikjes); vergelijk de rondetijd \
+            en luister.",
+        get: |e| e.nova_shared_late_write,
+        set: |e, v| e.nova_shared_late_write = v,
+    },
+    ExperimentInfo {
+        key: "nova_avoid_virtual",
+        label: "Nova 5: echte headset i.p.v. Sonar",
+        description: "Onbewezen — test op PC2. Is het gekozen (of standaard) apparaat een virtueel \
+            apparaat zoals \"SteelSeries Sonar - Chat\", dan opent LocalVoice het echte \
+            SteelSeries-endpoint (alleen als er precies één is). Sonar voegt eigen buffering toe en \
+            exclusive kan daar nooit. Risico: Sonar-instellingen (ChatMix, EQ) gelden niet voor \
+            LocalVoice.",
+        get: |e| e.nova_avoid_virtual,
+        set: |e, v| e.nova_avoid_virtual = v,
+    },
+];
 
 impl Experiments {
     /// "key=aan, key2=uit" — for the log and "Statistieken kopiëren".
