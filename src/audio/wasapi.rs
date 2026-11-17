@@ -19,11 +19,19 @@
 //! Errors keep their WASAPI HRESULT. Use [`is_device_invalidated`] to detect
 //! an unplugged/changed device (reopen the stream) and
 //! [`exclusive_unavailable`] to decide on the shared-mode fallback.
+//!
+//! Night run N3 (Arctis Nova 5): [`open_with_options`] takes
+//! [`NovaOptions`] (experiment toggles, all off = the behaviour above,
+//! unchanged). The variants themselves live in `nova_win.rs`; this file only
+//! carries the hooks: device-side resampling for exclusive streams at other
+//! rates, timer-driven (polling) exclusive streams, RAW / per-format shared
+//! streams and the shared-mode late write.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::thread;
 
+use std::sync::atomic::AtomicU64;
 use windows::core::{w, Interface, Result, GUID, HSTRING};
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Foundation::{CloseHandle, E_INVALIDARG, HANDLE, S_OK, WAIT_OBJECT_0};
@@ -44,6 +52,8 @@ pub use super::backend::DeviceEntry;
 use super::convert::{DeviceFormat, SampleFormat};
 use super::exclusive::{aligned_period_hns, channel_mask, FormatCandidate, EXCLUSIVE_CANDIDATES};
 pub use super::exclusive::{ExclusiveUnavailable, ShareMode};
+pub use super::nova::NovaOptions;
+use super::resample::Resampler;
 
 pub const INTERNAL_RATE: u32 = 48_000;
 
@@ -72,6 +82,13 @@ pub struct EndpointInfo {
 impl EndpointInfo {
     pub fn period_ms(&self) -> f32 {
         self.period_frames as f32 * 1000.0 / self.format.sample_rate as f32
+    }
+
+    /// `frames` at the device rate expressed at [`INTERNAL_RATE`]. Identity
+    /// for 48 kHz devices (every stream unless an N3 experiment opened the
+    /// device at another rate).
+    pub fn internal_frames(&self, frames: u32) -> u32 {
+        super::nova::convert_frames(frames, self.format.sample_rate, INTERNAL_RATE)
     }
 }
 
@@ -110,7 +127,7 @@ impl Drop for MmcssGuard {
     }
 }
 
-struct EventHandle(HANDLE);
+pub(super) struct EventHandle(pub(super) HANDLE);
 
 impl Drop for EventHandle {
     fn drop(&mut self) {
@@ -121,8 +138,10 @@ impl Drop for EventHandle {
 }
 
 pub struct Endpoint {
-    client: IAudioClient,
-    event: EventHandle,
+    pub(super) client: IAudioClient,
+    /// Event set by WASAPI, or (for [`Endpoint::polling`]) a waitable timer
+    /// that [`Endpoint::wait`] arms itself.
+    pub(super) event: EventHandle,
     pub info: EndpointInfo,
     /// Share mode this endpoint was opened in. In exclusive mode
     /// `info.low_latency` is also true and `info.period_frames ==
@@ -134,6 +153,17 @@ pub struct Endpoint {
     /// True when a specific device id was requested but that device no
     /// longer exists (or is not active), so the Windows default was opened.
     pub fell_back_to_default: bool,
+    /// N3 `nova_excl_polling`: exclusive stream without event callback; the
+    /// loops poll the padding on a high-resolution timer every `poll_hns`.
+    pub(super) polling: bool,
+    pub(super) poll_hns: i64,
+    /// N3 `nova_shared_late_write`: shared-mode render waits this long
+    /// (100 ns) after the engine's event before writing. 0 = off.
+    pub(super) late_write_hns: i64,
+    /// Timer for the late write (created only when `late_write_hns > 0`).
+    pub(super) late_timer: Option<EventHandle>,
+    /// Late writes that missed the engine pass (logged when the loop ends).
+    pub(super) late_misses: AtomicU64,
 }
 
 /// True when `e` means the endpoint is gone or was reconfigured
@@ -169,7 +199,7 @@ pub fn exclusive_unavailable(e: &windows::core::Error) -> Option<ExclusiveUnavai
     }
 }
 
-fn device_id(device: &IMMDevice) -> Result<String> {
+pub(super) fn device_id(device: &IMMDevice) -> Result<String> {
     unsafe {
         let p = device.GetId()?;
         let id = p.to_string().unwrap_or_default();
@@ -179,7 +209,7 @@ fn device_id(device: &IMMDevice) -> Result<String> {
 }
 
 /// WAVEFORMATEXTENSIBLE for an exclusive-mode candidate at `rate`.
-fn candidate_format(c: FormatCandidate, rate: u32) -> WAVEFORMATEXTENSIBLE {
+pub(super) fn candidate_format(c: FormatCandidate, rate: u32) -> WAVEFORMATEXTENSIBLE {
     let block = c.channels * c.container_bits() / 8;
     WAVEFORMATEXTENSIBLE {
         Format: WAVEFORMATEX {
@@ -206,7 +236,7 @@ fn candidate_format(c: FormatCandidate, rate: u32) -> WAVEFORMATEXTENSIBLE {
 
 /// Activates a fresh IAudioClient on `device` and (best effort) tags it as
 /// GameChat. `SetClientProperties` must precede `Initialize`.
-unsafe fn activate_exclusive_client(device: &IMMDevice) -> Result<IAudioClient> {
+pub(super) unsafe fn activate_exclusive_client(device: &IMMDevice) -> Result<IAudioClient> {
     let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
     if let Ok(c2) = client.cast::<IAudioClient2>() {
         let props = AudioClientProperties {
@@ -220,14 +250,14 @@ unsafe fn activate_exclusive_client(device: &IMMDevice) -> Result<IAudioClient> 
     Ok(client)
 }
 
-fn flow(dir: Direction) -> EDataFlow {
+pub(super) fn flow(dir: Direction) -> EDataFlow {
     match dir {
         Direction::Capture => eCapture,
         Direction::Render => eRender,
     }
 }
 
-fn enumerator() -> Result<IMMDeviceEnumerator> {
+pub(super) fn enumerator() -> Result<IMMDeviceEnumerator> {
     unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
 }
 
@@ -264,7 +294,7 @@ pub fn list_devices(dir: Direction) -> Result<Vec<DeviceEntry>> {
 
 /// Resolves `device_id` to an active device, or the default (eConsole) one.
 /// The bool is true when `device_id` was given but could not be used.
-fn resolve_device(dir: Direction, device_id: Option<&str>) -> Result<(IMMDevice, bool)> {
+pub(super) fn resolve_device(dir: Direction, device_id: Option<&str>) -> Result<(IMMDevice, bool)> {
     unsafe {
         let enumerator = enumerator()?;
         if let Some(id) = device_id {
@@ -280,7 +310,7 @@ fn resolve_device(dir: Direction, device_id: Option<&str>) -> Result<(IMMDevice,
     }
 }
 
-fn friendly_name(device: &IMMDevice) -> Result<String> {
+pub(super) fn friendly_name(device: &IMMDevice) -> Result<String> {
     unsafe {
         let store = device.OpenPropertyStore(STGM_READ)?;
         let value = store.GetValue(&PKEY_Device_FriendlyName)?;
@@ -289,7 +319,7 @@ fn friendly_name(device: &IMMDevice) -> Result<String> {
 }
 
 /// Interprets a WAVEFORMATEX(TENSIBLE) pointer returned by WASAPI.
-unsafe fn parse_format(ptr: *const WAVEFORMATEX) -> Option<DeviceFormat> {
+pub(super) unsafe fn parse_format(ptr: *const WAVEFORMATEX) -> Option<DeviceFormat> {
     let wf = std::ptr::read_unaligned(ptr);
     let tag = wf.wFormatTag as u32;
     let bits = wf.wBitsPerSample;
@@ -329,7 +359,7 @@ unsafe fn parse_format(ptr: *const WAVEFORMATEX) -> Option<DeviceFormat> {
 /// exclusive-mode candidate plus a description for diagnostics. That is the
 /// format a driver is most likely to accept in exclusive mode, e.g. packed
 /// 24-bit stereo on many USB headsets. `None` if unreadable or unusable.
-unsafe fn native_format(device: &IMMDevice) -> Option<(DeviceFormat, FormatCandidate)> {
+pub(super) unsafe fn native_format(device: &IMMDevice) -> Option<(DeviceFormat, FormatCandidate)> {
     let store = device.OpenPropertyStore(STGM_READ).ok()?;
     let value = store.GetValue(&PKEY_AudioEngine_DeviceFormat).ok()?;
     let raw = &value.Anonymous.Anonymous;
@@ -361,7 +391,7 @@ unsafe fn native_format(device: &IMMDevice) -> Option<(DeviceFormat, FormatCandi
     Some((fmt, candidate))
 }
 
-fn float_format(rate: u32, channels: u16) -> WAVEFORMATEXTENSIBLE {
+pub(super) fn float_format(rate: u32, channels: u16) -> WAVEFORMATEXTENSIBLE {
     let block = channels * 4;
     WAVEFORMATEXTENSIBLE {
         Format: WAVEFORMATEX {
@@ -382,7 +412,22 @@ fn float_format(rate: u32, channels: u16) -> WAVEFORMATEXTENSIBLE {
     }
 }
 
-fn unsupported(what: &str) -> windows::core::Error {
+/// Tags a shared-mode client as GameChat (D13) with stream `options`.
+/// `SetClientProperties` must precede `Initialize`.
+pub(super) unsafe fn set_game_chat(
+    client: &IAudioClient3,
+    options: AUDCLNT_STREAMOPTIONS,
+) -> Result<()> {
+    let props = AudioClientProperties {
+        cbSize: std::mem::size_of::<AudioClientProperties>() as u32,
+        bIsOffload: false.into(),
+        eCategory: AudioCategory_GameChat,
+        Options: options,
+    };
+    client.SetClientProperties(&props)
+}
+
+pub(super) fn unsupported(what: &str) -> windows::core::Error {
     windows::core::Error::new(AUDCLNT_E_UNSUPPORTED_FORMAT, what)
 }
 
@@ -413,12 +458,16 @@ impl Endpoint {
     /// Same exclusive-mode rules as [`Endpoint::open_default_with`].
     pub fn open(dir: Direction, device_id: Option<&str>, mode: ShareMode) -> Result<Self> {
         let (device, fell_back_to_default) = resolve_device(dir, device_id)?;
-        let mut ep = Self::open_device(&device, mode)?;
+        let mut ep = Self::open_device(&device, mode, &NovaOptions::default())?;
         ep.fell_back_to_default = fell_back_to_default;
         Ok(ep)
     }
 
-    fn open_device(device: &IMMDevice, mode: ShareMode) -> Result<Self> {
+    pub(super) fn open_device(
+        device: &IMMDevice,
+        mode: ShareMode,
+        opts: &NovaOptions,
+    ) -> Result<Self> {
         unsafe {
             let name = friendly_name(device).unwrap_or_else(|_| "<onbekend>".into());
             let device_id = device_id(device).unwrap_or_default();
@@ -426,26 +475,26 @@ impl Endpoint {
                 return Self::open_exclusive(device, name, device_id);
             }
 
-            let client3: IAudioClient3 = device.Activate(CLSCTX_ALL, None)?;
-            let props = AudioClientProperties {
-                cbSize: std::mem::size_of::<AudioClientProperties>() as u32,
-                bIsOffload: false.into(),
-                eCategory: AudioCategory_GameChat,
-                Options: AUDCLNT_STREAMOPTIONS_NONE,
-            };
-            client3.SetClientProperties(&props)?;
-
-            let mix = client3.GetMixFormat()?;
-            let mix_fmt = parse_format(mix);
-            let result = Self::init(&client3, mix, mix_fmt);
-            CoTaskMemFree(Some(mix as *const _));
-            let (format, period_frames, low_latency, detail) = result?;
+            let (client3, format, period_frames, low_latency, detail) =
+                if opts.shared_raw || opts.shared_format_sweep {
+                    // N3 experiments: RAW stream option / per-format periods.
+                    super::nova_win::open_shared_variant(device, opts)?
+                } else {
+                    let client3: IAudioClient3 = device.Activate(CLSCTX_ALL, None)?;
+                    set_game_chat(&client3, AUDCLNT_STREAMOPTIONS_NONE)?;
+                    let mix = client3.GetMixFormat()?;
+                    let mix_fmt = parse_format(mix);
+                    let result = Self::init(&client3, mix, mix_fmt);
+                    CoTaskMemFree(Some(mix as *const _));
+                    let (format, period_frames, low_latency, detail) = result?;
+                    (client3, format, period_frames, low_latency, detail)
+                };
 
             let event = EventHandle(CreateEventW(None, false, false, None)?);
             client3.SetEventHandle(event.0)?;
             let buffer_frames = client3.GetBufferSize()?;
 
-            Ok(Endpoint {
+            let mut ep = Endpoint {
                 client: client3.into(),
                 event,
                 info: EndpointInfo {
@@ -459,7 +508,16 @@ impl Endpoint {
                 mode: ShareMode::Shared,
                 device_id,
                 fell_back_to_default: false,
-            })
+                polling: false,
+                poll_hns: 0,
+                late_write_hns: 0,
+                late_timer: None,
+                late_misses: AtomicU64::new(0),
+            };
+            if opts.shared_late_write {
+                super::nova_win::enable_late_write(&mut ep);
+            }
+            Ok(ep)
         }
     }
 
@@ -558,10 +616,15 @@ impl Endpoint {
             mode: ShareMode::Exclusive,
             device_id,
             fell_back_to_default: false,
+            polling: false,
+            poll_hns: 0,
+            late_write_hns: 0,
+            late_timer: None,
+            late_misses: AtomicU64::new(0),
         })
     }
 
-    unsafe fn init(
+    pub(super) unsafe fn init(
         client: &IAudioClient3,
         mix: *const WAVEFORMATEX,
         mix_fmt: Option<DeviceFormat>,
@@ -614,7 +677,24 @@ impl Endpoint {
     }
 
     fn wait(&self) -> bool {
+        if self.polling {
+            // Timer-driven exclusive stream (N3): re-arm the one-shot timer.
+            super::nova_win::arm_timer(&self.event, self.poll_hns);
+        }
         unsafe { WaitForSingleObject(self.event.0, 200) == WAIT_OBJECT_0 }
+    }
+
+    /// Resampler from the device rate to [`INTERNAL_RATE`] (capture) or back
+    /// (render); `None` for 48 kHz devices, i.e. always in default behaviour.
+    fn resampler(&self, to_device: bool) -> Option<Resampler> {
+        let rate = self.info.format.sample_rate;
+        (rate != INTERNAL_RATE).then(|| {
+            if to_device {
+                Resampler::new(INTERNAL_RATE, rate)
+            } else {
+                Resampler::new(rate, INTERNAL_RATE)
+            }
+        })
     }
 
     /// Event-driven capture loop. `on_audio` receives mono i16 chunks.
@@ -627,6 +707,12 @@ impl Endpoint {
         let block = fmt.block_align();
         // Allocated once, before the realtime loop.
         let mut mono = vec![0i16; self.info.buffer_frames as usize];
+        // N3: device rate other than 48 kHz (never in default behaviour).
+        let mut resampler = self.resampler(false);
+        let mut mono48 = match &resampler {
+            Some(_) => vec![0i16; self.info.internal_frames(self.info.buffer_frames) as usize + 8],
+            None => Vec::new(),
+        };
 
         unsafe { self.client.Start()? };
         while !stop.load(Ordering::Relaxed) {
@@ -653,7 +739,15 @@ impl Endpoint {
                     super::convert::device_to_mono(bytes, &fmt, &mut mono[..n]);
                 }
                 unsafe { capture.ReleaseBuffer(frames)? };
-                on_audio(&mono[..n]);
+                match resampler.as_mut() {
+                    None => on_audio(&mono[..n]),
+                    Some(rs) => {
+                        let (_, made) = rs.process(&mono[..n], &mut mono48);
+                        if made > 0 {
+                            on_audio(&mono48[..made]);
+                        }
+                    }
+                }
             }
         }
         unsafe { self.client.Stop()? };
@@ -686,6 +780,15 @@ impl Endpoint {
         let block = fmt.block_align();
         let total = self.info.buffer_frames;
         let mut mono = vec![0i16; total as usize];
+        // N3: device rate other than 48 kHz (never in default behaviour):
+        // `fill` writes 48 kHz into `mono48`, resampled into `mono`.
+        let mut resampler = self.resampler(true);
+        let mut mono48 = match &resampler {
+            Some(_) => vec![0i16; self.info.internal_frames(total) as usize + 8],
+            None => Vec::new(),
+        };
+        let late = self.late_write_hns > 0 && self.mode == ShareMode::Shared;
+        let mut late_wakes = 0u64;
 
         // Pre-roll one period of silence so the first event has something to play.
         unsafe {
@@ -694,12 +797,31 @@ impl Endpoint {
             render.ReleaseBuffer(pre, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)?;
             self.client.Start()?;
         }
-        let exclusive = self.mode == ShareMode::Exclusive;
+        // Ping-pong exclusive (event-driven); a polling exclusive stream (N3)
+        // is sized by its padding like a shared one.
+        let exclusive = self.mode == ShareMode::Exclusive && !self.polling;
         while !stop.load(Ordering::Relaxed) {
             if !self.wait() {
                 // See run_capture: surfaces AUDCLNT_E_DEVICE_INVALIDATED.
                 unsafe { self.client.GetCurrentPadding()? };
                 continue;
+            }
+            if late {
+                // N3 late write: wait until just before the engine's next
+                // pass. If the engine passed meanwhile (padding dropped), we
+                // woke too late: count it and swallow that pass's event so
+                // the next wait lines up with the engine again.
+                let before = unsafe { self.client.GetCurrentPadding()? };
+                if let Some(t) = &self.late_timer {
+                    super::nova_win::arm_timer(t, self.late_write_hns);
+                    unsafe { WaitForSingleObject(t.0, 50) };
+                }
+                late_wakes += 1;
+                let after = unsafe { self.client.GetCurrentPadding()? };
+                if after < before {
+                    self.late_misses.fetch_add(1, Ordering::Relaxed);
+                    unsafe { WaitForSingleObject(self.event.0, 0) };
+                }
             }
             let (padding, room) = if exclusive {
                 (0, total as usize)
@@ -707,11 +829,31 @@ impl Endpoint {
                 let padding = unsafe { self.client.GetCurrentPadding()? };
                 (padding, (total - padding) as usize)
             };
-            let mut n = fill(&mut mono[..room], padding).min(room);
-            if exclusive {
-                mono[n..room].fill(0);
-                n = room;
-            }
+            let n = match resampler.as_mut() {
+                None => {
+                    let mut n = fill(&mut mono[..room], padding).min(room);
+                    if exclusive {
+                        mono[n..room].fill(0);
+                        n = room;
+                    }
+                    n
+                }
+                Some(rs) => {
+                    // 48 kHz frames that make exactly `room` device frames
+                    // (exclusive) or at most `room` (polling).
+                    let k = rs.input_for_output(room).min(mono48.len());
+                    let pad48 = self.info.internal_frames(padding);
+                    let m = fill(&mut mono48[..k], pad48).min(k);
+                    if exclusive {
+                        mono48[m..k].fill(0);
+                        let (_, made) = rs.process(&mono48[..k], &mut mono[..room]);
+                        mono[made..room].fill(0);
+                        room
+                    } else {
+                        rs.process(&mono48[..m], &mut mono[..room]).1
+                    }
+                }
+            };
             if n == 0 {
                 continue;
             }
@@ -723,6 +865,15 @@ impl Endpoint {
             }
         }
         unsafe { self.client.Stop()? };
+        if late {
+            // After the realtime loop: logging is fine here.
+            crate::logfile::line(format!(
+                "[nova] laat schrijven ({:.1} ms na event): {} van {} rondes te laat",
+                self.late_write_hns as f64 / 10_000.0,
+                self.late_misses.load(Ordering::Relaxed),
+                late_wakes,
+            ));
+        }
         Ok(())
     }
 }
@@ -763,29 +914,86 @@ pub fn open_with_fallback(
     device_id: Option<&str>,
     low_latency: bool,
 ) -> Result<(Endpoint, Option<String>)> {
+    open_with_options(dir, device_id, low_latency, &NovaOptions::default())
+}
+
+/// [`open_with_fallback`] plus the N3 experiment hooks in `opts`. With
+/// `NovaOptions::default()` (all experiments off) it is exactly
+/// [`open_with_fallback`]'s behaviour.
+///
+/// Order: pick the device (optionally a real endpoint instead of a
+/// Sonar/virtual one), optionally log the capability report, try the
+/// standard exclusive open, then (only after that failed) the exclusive
+/// fallback variants, then shared mode (optionally with RAW / per-format
+/// periods / late write).
+pub fn open_with_options(
+    dir: Direction,
+    device_id: Option<&str>,
+    low_latency: bool,
+    opts: &NovaOptions,
+) -> Result<(Endpoint, Option<String>)> {
+    let (device, fell_back_to_default) = resolve_device(dir, device_id)?;
+    let mut nova_notices: Vec<String> = Vec::new();
+    let device = if opts.avoid_virtual {
+        match super::nova_win::real_endpoint_for(dir, &device) {
+            Some((real, note)) => {
+                nova_notices.push(note);
+                real
+            }
+            None => device,
+        }
+    } else {
+        device
+    };
+    if opts.diagnose {
+        super::nova_win::diagnose(dir, &device);
+    }
     let mut exclusive_notice = None;
+    let open = |mode| Endpoint::open_device(&device, mode, opts);
     let ep = if low_latency {
-        match Endpoint::open(dir, device_id, ShareMode::Exclusive) {
+        match open(ShareMode::Exclusive) {
             Ok(ep) => ep,
             Err(e) => match exclusive_unavailable(&e) {
                 Some(why) => {
-                    // The technical reason goes along into the log: it tells
-                    // whether a format, the period or another app was the
-                    // problem.
-                    exclusive_notice = Some(format!("{} [{dir:?}: {e}]", why.notice()));
-                    Endpoint::open(dir, device_id, ShareMode::Shared)?
+                    // Format/period refusals only: another app holding the
+                    // device or the user's "no exclusive" setting cannot be
+                    // fixed by trying other formats.
+                    let fallback = if opts.any_exclusive_fallback()
+                        && why == ExclusiveUnavailable::UnsupportedFormat
+                    {
+                        super::nova_win::open_exclusive_fallback(dir, &device, opts, &e)
+                    } else {
+                        Err(String::new())
+                    };
+                    match fallback {
+                        Ok((ep, note)) => {
+                            nova_notices.push(note);
+                            ep
+                        }
+                        Err(note) => {
+                            // The technical reason goes along into the log: it
+                            // tells whether a format, the period or another
+                            // app was the problem.
+                            exclusive_notice =
+                                Some(format!("{} [{dir:?}: {e}]{note}", why.notice()));
+                            open(ShareMode::Shared)?
+                        }
+                    }
                 }
                 None => return Err(e),
             },
         }
     } else {
-        Endpoint::open(dir, device_id, ShareMode::Shared)?
+        open(ShareMode::Shared)?
     };
+    let mut ep = ep;
+    ep.fell_back_to_default = fell_back_to_default;
     let notices: Vec<String> = ep
         .fell_back_to_default
         .then(|| fallback_notice(dir).to_string())
         .into_iter()
         .chain(exclusive_notice)
+        .chain(nova_notices)
         .collect();
     let notice = (!notices.is_empty()).then(|| notices.join(" "));
     Ok((ep, notice))
@@ -828,13 +1036,41 @@ where
     R: FnOnce(&Endpoint, Option<String>) -> T + Send + 'static,
     F: FnOnce(&Endpoint) -> windows::core::Result<()> + Send + 'static,
 {
+    spawn_audio_thread_opts(
+        dir,
+        device_id,
+        low_latency,
+        NovaOptions::default(),
+        info_tx,
+        report,
+        body,
+    )
+}
+
+/// [`spawn_audio_thread_with`] with the N3 experiment options (opens via
+/// [`open_with_options`]).
+pub fn spawn_audio_thread_opts<T, R, F>(
+    dir: Direction,
+    device_id: Option<String>,
+    low_latency: bool,
+    opts: NovaOptions,
+    info_tx: mpsc::Sender<std::result::Result<T, String>>,
+    report: R,
+    body: F,
+) -> thread::JoinHandle<()>
+where
+    T: Send + 'static,
+    R: FnOnce(&Endpoint, Option<String>) -> T + Send + 'static,
+    F: FnOnce(&Endpoint) -> windows::core::Result<()> + Send + 'static,
+{
     thread::Builder::new()
         .name(format!("{dir:?}").to_lowercase())
         .spawn(move || {
             let result = (|| {
                 let _com = ComGuard::new()?;
                 let _mmcss = MmcssGuard::pro_audio();
-                let (ep, notice) = open_with_fallback(dir, device_id.as_deref(), low_latency)?;
+                let (ep, notice) =
+                    open_with_options(dir, device_id.as_deref(), low_latency, &opts)?;
                 let _ = info_tx.send(Ok(report(&ep, notice)));
                 body(&ep)
             })();

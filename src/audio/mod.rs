@@ -10,4 +10,6 @@ pub mod sim;
 #[cfg(windows)]
 pub mod loopback;
 #[cfg(windows)]
+mod nova_win;
+#[cfg(windows)]
 pub mod wasapi;
