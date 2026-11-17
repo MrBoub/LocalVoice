@@ -55,10 +55,13 @@ fn model() {
         .unwrap_or(1);
     let experiments = crate::experiments::Experiments::default().with_env_overrides();
     println!("Experimenten: {}", experiments.summary());
-    for mut c in standard_models()
-        .into_iter()
-        .filter(|c| c.name.contains(&only))
-    {
+    // LOCALVOICE_SWEEP=laat: the late-write sweep instead of the standard set.
+    let set = if std::env::var("LOCALVOICE_SWEEP").is_ok_and(|v| v == "laat") {
+        crate::latency_model::late_write_sweep()
+    } else {
+        standard_models()
+    };
+    for mut c in set.into_iter().filter(|c| c.name.contains(&only)) {
         c.experiments = experiments;
         println!("{}", run_seeds(&c, seeds).line(&c.name));
     }
