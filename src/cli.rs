@@ -133,6 +133,11 @@ mod platform {
             sensitivity: cfg.sensitivity,
             ..EngineConfig::app(paired)
         };
+        let _ = crate::logfile::init(&config::default_dir().join("localvoice.log"));
+        crate::logfile::line(format!(
+            "LocalVoice {} --console gestart",
+            env!("CARGO_PKG_VERSION")
+        ));
         let engine = Engine::start(engine_cfg, identity, &backend).unwrap_or_else(|e| fail(e));
         let st = engine.state();
         for (label, info) in [("Microfoon", &st.capture), ("Headset  ", &st.render)] {

@@ -319,6 +319,7 @@ Audio is in CI niet echt te testen. Daarom werken we in twee lagen:
 | D30 | Diagnosemodus | `--console` draait dezelfde engine zonder UI | Testen op echte pc's kan zonder dat de tray-UI al bewezen werkt | Interview | 2026-11-17 |
 | D31 | Buffer-doel (herzien) | Doel = `2 × 2 ms + min(periode ander, eigen periode) + headroom`; na een underrun stijgt headroom met max. één frame; bij een dal < 2 ms wordt op een stil moment 5 ms stilte ingevoegd; regelaar en weggooien sturen op het laagste dal van de laatste 2 s; primen op doel + één zender-blok | Zelftest op de pc van de gebruiker (zeer nauwkeurige timers) liet zien dat het kruismoment een render-event plus de wachtrij-marge kost: met één marge liep de buffer leeg en schoot het doel daarna naar 32 ms | Interview | 2026-11-17 |
 | D32 | Twee executables | `LocalVoice.exe` (GUI-subsystem, tray) en `LocalVoiceCli.exe` (console) uit dezelfde code | Tray-app zonder consolevenster, en diagnosemodi waar PowerShell gewoon op wacht | Interview | 2026-11-17 |
+| D33 | Diagnose | Logbestand (control-thread vergelijkt tellers, nooit vanuit audio-threads), knop "Statistieken kopiëren", knop "Logmap openen" | Gebruiker test op eigen hardware; logs en statistieken moeten zonder moeite te delen zijn | Interview | 2026-11-17 |
 
 ---
 

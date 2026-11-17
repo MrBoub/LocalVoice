@@ -12,6 +12,7 @@ pub mod gate;
 pub mod harness;
 pub mod jitter;
 pub mod link;
+pub mod logfile;
 pub mod platform;
 pub mod playout;
 pub mod protocol;

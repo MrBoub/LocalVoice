@@ -622,7 +622,9 @@ pub fn standard_scenarios(scale: f64) -> Vec<Scenario> {
             "standaard headsets (10 ms), klokken ±100 ppm",
             std_a(),
             std_b(),
-            45.0,
+            // Equal 10 ms periods need a full period of reserve at the
+            // crossing moment (D31): ~46-48 ms end-to-end incl. both devices.
+            52.0,
         ),
         base(
             "verschillende headsets: 10 ms ↔ 2,67 ms",
@@ -638,7 +640,7 @@ pub fn standard_scenarios(scale: f64) -> Vec<Scenario> {
         ),
         Scenario {
             pairing: Pairing::ViaCode,
-            ..base("eerste keer: koppelen met code", std_a(), std_b(), 45.0)
+            ..base("eerste keer: koppelen met code", std_a(), std_b(), 52.0)
         },
         Scenario {
             net: NetCfg {
@@ -649,7 +651,7 @@ pub fn standard_scenarios(scale: f64) -> Vec<Scenario> {
             },
             // Each lost packet may cost one (faded) dropout.
             max_glitches: (secs * 200.0 * 0.005 * 3.0) as usize + 2,
-            ..base("netwerkjitter 2 ms + 0,5% verlies", std_a(), std_b(), 50.0)
+            ..base("netwerkjitter 2 ms + 0,5% verlies", std_a(), std_b(), 55.0)
         },
         Scenario {
             network_change_at: Some(secs / 2.0),
@@ -657,7 +659,7 @@ pub fn standard_scenarios(scale: f64) -> Vec<Scenario> {
             // handshake): up to 2 s x 40% tone duty in 2.5 ms blocks.
             max_glitches: 350,
             missing_tones_ok: 2,
-            ..base("slaapstand/IP-wissel halverwege", std_a(), std_b(), 50.0)
+            ..base("slaapstand/IP-wissel halverwege", std_a(), std_b(), 55.0)
         },
     ]
 }

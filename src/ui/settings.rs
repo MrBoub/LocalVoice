@@ -3,7 +3,9 @@
 
 use super::Shell;
 use crate::config::{Config, Hotkey, SENSITIVITY_DB_SPAN, VOLUME_MAX};
-use crate::ui_model::{circle_rgba, status_line, AudioDevice, PairingState, TrayColour, UiCommand};
+use crate::ui_model::{
+    circle_rgba, status_line, tray_colour, AudioDevice, PairingState, TrayColour, UiCommand,
+};
 use eframe::egui::{self, Color32, RichText};
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -42,8 +44,9 @@ pub(crate) fn native_options() -> eframe::NativeOptions {
             .with_title("LocalVoice — Instellingen")
             .with_app_id("LocalVoice")
             .with_icon(icon)
-            .with_inner_size([440.0, 620.0])
-            .with_min_inner_size([360.0, 300.0]),
+            .with_inner_size([540.0, 760.0])
+            .with_min_inner_size([420.0, 420.0])
+            .with_resizable(true),
         renderer: eframe::Renderer::Glow,
         // Closing the window returns from run_native instead of exiting.
         run_and_return: true,
@@ -57,7 +60,13 @@ pub(crate) struct SettingsApp {
 }
 
 impl SettingsApp {
-    pub(crate) fn new(shell: Rc<RefCell<Shell>>, _cc: &eframe::CreationContext<'_>) -> Self {
+    pub(crate) fn new(shell: Rc<RefCell<Shell>>, cc: &eframe::CreationContext<'_>) -> Self {
+        // Wrap long texts instead of running past the window edge, and keep
+        // hover texts narrow enough to fit inside the window.
+        cc.egui_ctx.all_styles_mut(|style| {
+            style.wrap_mode = Some(egui::TextWrapMode::Wrap);
+            style.spacing.tooltip_width = 300.0;
+        });
         {
             let mut sh = shell.borrow_mut();
             let text = sh.config.hotkey.clone();
@@ -94,12 +103,24 @@ impl eframe::App for SettingsApp {
 
 fn draw(sh: &mut Shell, ui: &mut egui::Ui) {
     let paired = sh.config.paired_peer.is_some();
-    ui.heading(status_line(&sh.snapshot.status, paired));
+    // The default egui font has no "●"/"○": draw the status dot ourselves.
+    let line = status_line(&sh.snapshot.status, paired);
+    let text = line.trim_start_matches(['●', '○', '⚠', ' ']).to_string();
+    let [r, g, b] = tray_colour(&sh.snapshot.status).rgb();
+    ui.horizontal(|ui| {
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
+        ui.painter()
+            .circle_filled(rect.center(), 6.5, Color32::from_rgb(r, g, b));
+        ui.heading(text);
+    });
     if let Some((notice, _)) = &sh.notice {
-        ui.colored_label(WARN, format!("⚠ {notice}"));
+        ui.colored_label(WARN, format!("Let op: {notice}"));
     }
     if let Some(e) = sh.hotkey_error() {
-        ui.colored_label(WARN, format!("⚠ {e}. Kies hieronder een andere sneltoets."));
+        ui.colored_label(
+            WARN,
+            format!("Let op: {e}. Kies hieronder een andere sneltoets."),
+        );
     }
     ui.add_space(6.0);
 
@@ -110,7 +131,7 @@ fn draw(sh: &mut Shell, ui: &mut egui::Ui) {
         ui.group(|ui| {
             ui.colored_label(
                 WARN,
-                "Andere pc niet gevonden — mogelijk blokkeert de firewall LocalVoice \
+                "Andere pc niet gevonden - mogelijk blokkeert de firewall LocalVoice \
                  (netwerkprofiel 'Openbaar').",
             );
             if ui.button("Firewall-regel toevoegen").clicked() {
@@ -122,6 +143,7 @@ fn draw(sh: &mut Shell, ui: &mut egui::Ui) {
     ui.add_space(8.0);
     egui::Grid::new("settings-grid")
         .num_columns(2)
+        .min_col_width(130.0)
         .spacing([12.0, 10.0])
         .show(ui, |ui| {
             ui.label("Volume");
@@ -176,7 +198,7 @@ fn draw(sh: &mut Shell, ui: &mut egui::Ui) {
                     sh.edit_config(|c| c.low_latency_mode = on);
                     sh.send(UiCommand::SetLowLatency(on));
                 }
-                ui.colored_label(WARN, LOW_LATENCY_WARNING);
+                ui.add(egui::Label::new(RichText::new(LOW_LATENCY_WARNING).color(WARN)).wrap());
             });
             ui.end_row();
 
@@ -191,19 +213,67 @@ fn draw(sh: &mut Shell, ui: &mut egui::Ui) {
         .show(ui, |ui| {
             egui::Grid::new("stats-grid")
                 .num_columns(2)
+                .min_col_width(130.0)
                 .striped(true)
                 .show(ui, |ui| {
                     for (label, value) in sh.snapshot.stats.rows() {
                         ui.label(label);
-                        ui.monospace(value);
+                        ui.add(egui::Label::new(RichText::new(value).monospace()).wrap());
                         ui.end_row();
                     }
                 });
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .button("Statistieken kopiëren")
+                    .on_hover_text("Kopieert alle waarden als tekst, om te plakken in een bericht.")
+                    .clicked()
+                {
+                    ui.ctx().copy_text(stats_text(sh));
+                    sh.notice =
+                        Some(("Statistieken gekopieerd.".into(), std::time::Instant::now()));
+                }
+                if ui
+                    .button("Logmap openen")
+                    .on_hover_text("Opent de map met localvoice.log in Verkenner.")
+                    .clicked()
+                {
+                    let _ = std::process::Command::new("explorer")
+                        .arg(crate::config::default_dir())
+                        .spawn();
+                }
+            });
         });
 
     ui.add_space(12.0);
     ui.separator();
     forget_section(sh, ui);
+}
+
+/// Plain-text copy of the statistics panel plus the settings that matter.
+fn stats_text(sh: &Shell) -> String {
+    let device = |id: &Option<String>, list: &[AudioDevice]| match id {
+        None => "Windows-standaard".to_string(),
+        Some(id) => list
+            .iter()
+            .find(|d| &d.id == id)
+            .map_or_else(|| "niet aangesloten".to_string(), |d| d.name.clone()),
+    };
+    let c = &sh.config;
+    let mut out = format!(
+        "LocalVoice {} - statistieken\nStatus: {}\nMicrofoon: {}\nUitvoer: {}\nLage-latency modus: {}\nVolume {:.0} %, gevoeligheid {:+.0} dB\n",
+        env!("CARGO_PKG_VERSION"),
+        status_line(&sh.snapshot.status, c.paired_peer.is_some()),
+        device(&c.capture_device, &sh.snapshot.capture_devices),
+        device(&c.render_device, &sh.snapshot.render_devices),
+        if c.low_latency_mode { "aan" } else { "uit" },
+        c.volume * 100.0,
+        c.sensitivity * SENSITIVITY_DB_SPAN,
+    );
+    for (label, value) in sh.snapshot.stats.rows() {
+        out.push_str(&format!("{label}: {value}\n"));
+    }
+    out
 }
 
 fn send_devices(sh: &Shell) {
@@ -232,7 +302,8 @@ fn device_combo(
     let mut choice = current.clone();
     egui::ComboBox::from_id_salt(salt)
         .selected_text(selected_text)
-        .width(260.0)
+        .width(ui.available_width().clamp(160.0, 340.0))
+        .truncate()
         .show_ui(ui, |ui| {
             ui.selectable_value(&mut choice, None, DEFAULT);
             for d in devices {
@@ -318,8 +389,8 @@ fn pairing_section(sh: &mut Shell, ui: &mut egui::Ui) {
             }
             PairingState::Waiting { seconds_left } => {
                 ui.label(format!(
-                    "Zoeken naar de andere pc… (nog {seconds_left} s)\n\
-                     Kies op de andere pc ook Koppelen…"
+                    "Zoeken naar de andere pc... (nog {seconds_left} s)\n\
+                     Kies op de andere pc ook Koppelen..."
                 ));
                 if ui.button("Annuleren").clicked() {
                     sh.send(UiCommand::ConfirmPairing(false));
@@ -327,7 +398,7 @@ fn pairing_section(sh: &mut Shell, ui: &mut egui::Ui) {
             }
             PairingState::Failed(reason) => {
                 ui.colored_label(WARN, format!("Koppelen mislukt: {reason}"));
-                if ui.button("Opnieuw koppelen…").clicked() {
+                if ui.button("Opnieuw koppelen...").clicked() {
                     sh.start_pairing();
                 }
             }
@@ -336,8 +407,8 @@ fn pairing_section(sh: &mut Shell, ui: &mut egui::Ui) {
                     ui.label(format!("Gekoppeld met {}", peer.display_name));
                 }
                 None => {
-                    ui.label("Nog niet gekoppeld. Kies op beide pc's Koppelen… (binnen 60 s).");
-                    if ui.button("Koppelen…").clicked() {
+                    ui.label("Nog niet gekoppeld. Kies op beide pc's Koppelen... (binnen 60 s).");
+                    if ui.button("Koppelen...").clicked() {
                         sh.start_pairing();
                     }
                 }

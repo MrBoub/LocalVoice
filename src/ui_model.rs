@@ -91,6 +91,8 @@ pub struct EngineStats {
     pub packets_late: u64,
     pub underruns: u64,
     pub skipped_frames: u64,
+    /// Silent frames inserted to refill a nearly empty buffer.
+    pub stalled_frames: u64,
     pub buffer_resets: u64,
     /// Noise gate currently passing audio.
     pub gate_open: bool,
@@ -118,7 +120,10 @@ impl EngineStats {
     pub fn rows(&self) -> Vec<(&'static str, String)> {
         let yn = |b: bool| if b { "ja" } else { "nee" }.to_string();
         vec![
-            ("Latency (mond → oor)", format!("{:.1} ms", self.latency_ms)),
+            (
+                "Latency (mond tot oor)",
+                format!("{:.1} ms", self.latency_ms),
+            ),
             ("Buffervulling", format!("{:.1} ms", self.buffer_ms)),
             (
                 "Dal / doel",
@@ -150,13 +155,13 @@ impl EngineStats {
             ),
             ("Underruns", self.underruns.to_string()),
             (
-                "Overgeslagen frames / resets",
-                format!("{} / {}", self.skipped_frames, self.buffer_resets),
+                "Frames weggegooid / ingevoegd",
+                format!("{} / {}", self.skipped_frames, self.stalled_frames),
             ),
             (
                 "Gate",
                 format!(
-                    "{} (mic {:.0} dB, ruisvloer {:.0} dB)",
+                    "{}, mic {:.0} dB, ruisvloer {:.0} dB",
                     if self.gate_open { "open" } else { "dicht" },
                     self.mic_level_db,
                     self.noise_floor_db

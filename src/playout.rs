@@ -71,6 +71,8 @@ pub struct PlayoutStats {
     pub ppm: f64,
     /// Current trough target, in samples.
     pub target: usize,
+    /// Underrun-driven part of the target, in samples.
+    pub headroom: usize,
     /// Output samples rendered so far.
     pub rendered: u64,
     /// Extra input samples consumed by resampling (+) or stretched (-).
@@ -356,6 +358,7 @@ impl Playout {
         self.headroom = (self.headroom - HEADROOM_DECAY).max(0.0);
         let target = self.target();
         self.stats.target = target;
+        self.stats.headroom = self.headroom as usize;
         if self.primed && trough < SAFETY && self.stall_pending == 0 {
             // Dangerously close to empty (a dip the slow controller cannot
             // catch in time): insert silence in the next pause. Dips down to

@@ -126,6 +126,10 @@ pub struct Snapshot {
     pub skipped: u64,
     pub late: u64,
     pub gate_open: bool,
+    pub gate_floor_db: f32,
+    pub gate_level_db: f32,
+    pub headroom_ms: f32,
+    pub stalled: u64,
 }
 
 impl Snapshot {
@@ -170,6 +174,8 @@ type PacketProducer = rtrb::Producer<RxPacket>;
 
 #[derive(Default)]
 struct Stats {
+    headroom: AtomicU32,
+    stalled: AtomicU64,
     sessions: AtomicU64,
     sent: AtomicU64,
     received: AtomicU64,
@@ -198,6 +204,9 @@ struct Shared {
     sensitivity: AtomicU32,
     remote_level: RemoteLevel,
     gate_open: AtomicBool,
+    /// Gate noise floor / mic level in dBFS, as f32 bits.
+    gate_floor_db: AtomicU32,
+    gate_level_db: AtomicU32,
     state: Mutex<EngineState>,
     stats: Stats,
 }
@@ -300,6 +309,8 @@ impl Engine {
             sensitivity: AtomicU32::new(f32_bits(cfg.sensitivity)),
             remote_level: RemoteLevel::new(),
             gate_open: AtomicBool::new(false),
+            gate_floor_db: AtomicU32::new(f32_bits(-90.0)),
+            gate_level_db: AtomicU32::new(f32_bits(-90.0)),
             state: Mutex::new(EngineState {
                 link: LinkStatus::Searching,
                 peer: None,
@@ -439,6 +450,10 @@ impl Engine {
             skipped: l(&s.skipped),
             late: l(&s.late),
             gate_open: self.shared.gate_open.load(Ordering::Relaxed),
+            gate_floor_db: f32::from_bits(self.shared.gate_floor_db.load(Ordering::Relaxed)),
+            gate_level_db: f32::from_bits(self.shared.gate_level_db.load(Ordering::Relaxed)),
+            headroom_ms: r(&s.headroom),
+            stalled: l(&s.stalled),
         }
     }
 
@@ -490,6 +505,10 @@ fn start_audio(
             gate.set_remote_level(sh.remote_level.load());
             gate.process(&mut frame);
             sh.gate_open.store(gate.is_open(), Ordering::Relaxed);
+            sh.gate_floor_db
+                .store(f32_bits(gate.floor_db()), Ordering::Relaxed);
+            sh.gate_level_db
+                .store(f32_bits(gate.level_db()), Ordering::Relaxed);
             if sh.muted.load(Ordering::Relaxed) {
                 frame.fill(0);
             }
@@ -522,10 +541,6 @@ fn start_audio(
     let mut session = u64::MAX;
     let mut avg_fill = 0.0f32;
     let mut beep = Beep::default();
-    let debug = std::env::var_os("LOCALVOICE_DEBUG").is_some();
-    let mut last_dbg = (0u64, 0u64, 0u64, 0u64, 0u64);
-    let t0 = Instant::now();
-    let mut dbg_tick = Instant::now();
     let render_cb = Box::new(move |out: &mut [i16], padding: u32, period: u32| {
         let render_period = period as usize;
         while let Ok(p) = ring.pop() {
@@ -561,25 +576,6 @@ fn start_audio(
         }
         beep.mix(out);
 
-        if debug {
-            let ps = &playout.stats;
-            let now = (
-                ps.underruns,
-                ps.concealed,
-                ps.skipped_frames,
-                playout.jb.stats.late,
-                playout.jb.stats.resets,
-            );
-            if now != last_dbg || dbg_tick.elapsed() >= Duration::from_millis(500) {
-                dbg_tick = Instant::now();
-                eprintln!(
-                    "[render {:.3}s] underruns {} concealed {} skipped {} late {} resets {} | fill {} target {} trough {} ppm {:.0}",
-                    t0.elapsed().as_secs_f64(), now.0, now.1, now.2, now.3, now.4,
-                    playout.fill(), ps.target, ps.trough, ps.ppm
-                );
-                last_dbg = now;
-            }
-        }
         let st = &sh.stats;
         let fill = playout.fill() as f32;
         avg_fill += (fill - avg_fill) * 0.02;
@@ -594,6 +590,8 @@ fn start_audio(
         st.underruns.store(ps.underruns, Ordering::Relaxed);
         st.concealed.store(ps.concealed, Ordering::Relaxed);
         st.skipped.store(ps.skipped_frames, Ordering::Relaxed);
+        st.stalled.store(ps.stalled_frames, Ordering::Relaxed);
+        st.headroom.store(ps.headroom as u32, Ordering::Relaxed);
         st.late.store(playout.jb.stats.late, Ordering::Relaxed);
         want
     });
@@ -808,14 +806,10 @@ impl NetThread {
         self.replay = ReplayWindow::new();
         self.session_id += 1;
         self.shared.stats.sessions.fetch_add(1, Ordering::Relaxed);
-        if std::env::var_os("LOCALVOICE_DEBUG").is_some() {
-            eprintln!(
-                "[{:?} {:.2}s] new session #{} with {addr}",
-                self.me,
-                self.now().as_secs_f64(),
-                self.session_id
-            );
-        }
+        crate::logfile::line(format!(
+            "[{}] versleutelde sessie #{} met {addr}",
+            self.me, self.session_id
+        ));
         self.peer_addr = Some(addr);
         self.shared.set_active(Some(Active {
             transport: t,
@@ -974,14 +968,8 @@ impl NetThread {
     }
 
     fn on_action(&mut self, action: Action) {
-        if std::env::var_os("LOCALVOICE_DEBUG").is_some()
-            && !matches!(action, Action::SendBeacon(_) | Action::SendKeepalive { .. })
-        {
-            eprintln!(
-                "[{:?} {:.2}s] {action:?}",
-                self.me,
-                self.now().as_secs_f64()
-            );
+        if !matches!(action, Action::SendBeacon(_) | Action::SendKeepalive { .. }) {
+            crate::logfile::line(format!("[{}] link: {action:?}", self.me));
         }
         match action {
             Action::SendBeacon(b) => {

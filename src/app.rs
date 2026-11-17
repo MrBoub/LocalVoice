@@ -81,7 +81,15 @@ pub fn run() -> Result<(), String> {
         sensitivity: cfg.sensitivity,
         ..EngineConfig::app(paired)
     };
+    let _ = crate::logfile::init(&config::default_dir().join("localvoice.log"));
+    crate::logfile::line(format!(
+        "LocalVoice {} gestart (lage latency: {}, gekoppeld: {})",
+        env!("CARGO_PKG_VERSION"),
+        if cfg.low_latency_mode { "aan" } else { "uit" },
+        if paired.is_some() { "ja" } else { "nee" },
+    ));
     let engine = Engine::start(engine_cfg, identity, &backend)?;
+    log_devices(&engine.state());
 
     let (capture, render) = WasapiBackend::list_devices();
     let initial = UiSnapshot {
@@ -106,8 +114,35 @@ pub fn run() -> Result<(), String> {
     ui_result.map_err(|e| format!("{e:?}"))
 }
 
+/// Logs which devices the engine actually opened.
+fn log_devices(st: &EngineState) {
+    for (label, info) in [("Microfoon", &st.capture), ("Uitvoer", &st.render)] {
+        if let Some(i) = info {
+            crate::logfile::line(i.describe(label).replace('\n', " |"));
+            if let Some(n) = &i.notice {
+                crate::logfile::line(format!("  melding: {n}"));
+            }
+        }
+    }
+}
+
+/// Counters whose changes are logged (never from the audio threads).
+#[derive(Default, Clone, Copy, PartialEq)]
+struct Watched {
+    underruns: u64,
+    concealed: u64,
+    late: u64,
+    skipped: u64,
+    stalled: u64,
+    headroom_ms: u32,
+}
+
 struct Control {
     engine: Engine,
+    watched: Watched,
+    last_link: Option<LinkStatus>,
+    last_notice: Option<String>,
+    last_minute: Instant,
     backend: WasapiBackend,
     side: EngineSide,
     last_paired: Option<[u8; 32]>,
@@ -124,6 +159,10 @@ impl Control {
     ) -> Self {
         Control {
             engine,
+            watched: Watched::default(),
+            last_link: None,
+            last_notice: None,
+            last_minute: Instant::now(),
             backend,
             side,
             last_paired: paired,
@@ -190,6 +229,8 @@ impl Control {
         self.backend.clear_error();
         match self.engine.restart_audio(&self.backend) {
             Ok(()) => {
+                crate::logfile::line("Audio-apparaten (opnieuw) geopend");
+                log_devices(&self.engine.state());
                 let st = self.engine.state();
                 let notice = [
                     st.capture.and_then(|i| i.notice),
@@ -201,7 +242,10 @@ impl Control {
                 self.engine
                     .set_notice((!notice.is_empty()).then(|| notice.join(" ")));
             }
-            Err(e) => self.engine.set_notice(Some(format!("Audio-apparaat: {e}"))),
+            Err(e) => {
+                crate::logfile::line(format!("Audio openen mislukt: {e}"));
+                self.engine.set_notice(Some(format!("Audio-apparaat: {e}")));
+            }
         }
     }
 
@@ -259,9 +303,80 @@ impl Control {
     }
 
     /// Copies engine state into the UI snapshot and emits one-shot events.
+    /// Writes state changes and glitches to the log file, plus a stats
+    /// line every minute. Runs on the control thread at 10 Hz.
+    fn log_changes(&mut self, st: &EngineState, snap: &crate::engine::Snapshot) {
+        let log = crate::logfile::line;
+        if self.last_link != Some(st.link) {
+            log(format!(
+                "Verbinding: {:?} (pc {})",
+                st.link,
+                peer_name(st.peer)
+            ));
+            self.last_link = Some(st.link);
+        }
+        if st.notice != self.last_notice {
+            if let Some(n) = &st.notice {
+                log(format!("Melding: {n}"));
+            }
+            self.last_notice = st.notice.clone();
+        }
+        let now = Watched {
+            underruns: snap.underruns,
+            concealed: snap.concealed,
+            late: snap.late,
+            skipped: snap.skipped,
+            stalled: snap.stalled,
+            headroom_ms: snap.headroom_ms.round() as u32,
+        };
+        let was = self.watched;
+        if now != was {
+            let mut what = Vec::new();
+            if now.underruns > was.underruns {
+                what.push(format!("underrun x{}", now.underruns - was.underruns));
+            }
+            if now.concealed > was.concealed {
+                what.push(format!("verlies x{}", now.concealed - was.concealed));
+            }
+            if now.late > was.late {
+                what.push(format!("te laat x{}", now.late - was.late));
+            }
+            if now.skipped > was.skipped {
+                what.push(format!("frames weggegooid x{}", now.skipped - was.skipped));
+            }
+            if now.stalled > was.stalled {
+                what.push(format!("stilte ingevoegd x{}", now.stalled - was.stalled));
+            }
+            if now.headroom_ms != was.headroom_ms {
+                what.push(format!(
+                    "headroom {} -> {} ms",
+                    was.headroom_ms, now.headroom_ms
+                ));
+            }
+            // Counters reset on a new session: only log real increases.
+            if !what.is_empty() {
+                log(format!("Audio: {} | {}", what.join(", "), snap.line()));
+            }
+            self.watched = now;
+        }
+        if self.last_minute.elapsed() >= Duration::from_secs(60) {
+            self.last_minute = Instant::now();
+            if st.link == LinkStatus::Connected {
+                log(format!(
+                    "Stats: {} | ontvangen {} | gate: niveau {:.0} dB, ruisvloer {:.0} dB",
+                    snap.line(),
+                    snap.received,
+                    snap.gate_level_db,
+                    snap.gate_floor_db
+                ));
+            }
+        }
+    }
+
     fn publish(&mut self) {
         let st: EngineState = self.engine.state();
         let snap = self.engine.snapshot();
+        self.log_changes(&st, &snap);
 
         if st.paired_key != self.last_paired {
             self.last_paired = st.paired_key;
@@ -309,6 +424,10 @@ impl Control {
             underruns: snap.underruns,
             skipped_frames: snap.skipped,
             gate_open: snap.gate_open,
+            noise_floor_db: snap.gate_floor_db,
+            mic_level_db: snap.gate_level_db,
+            headroom_ms: snap.headroom_ms,
+            stalled_frames: snap.stalled,
             exclusive_mode: st
                 .capture
                 .as_ref()
