@@ -229,6 +229,15 @@ pub struct UiSnapshot {
     pub pairing: PairingState,
     /// No discovery packets for 10 s: offer "Firewall-regel toevoegen".
     pub firewall_suspected: bool,
+    /// Settings, devices and live numbers of the other PC (while connected).
+    pub remote: Option<RemoteView>,
+}
+
+/// What we know about the other PC (M9).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct RemoteView {
+    pub state: crate::remote::RemoteState,
+    pub devices: crate::remote::RemoteDevices,
 }
 
 impl Default for UiSnapshot {
@@ -241,6 +250,7 @@ impl Default for UiSnapshot {
             render_devices: Vec::new(),
             pairing: PairingState::Idle,
             firewall_suspected: false,
+            remote: None,
         }
     }
 }
@@ -258,6 +268,9 @@ impl UiSnapshot {
 /// One-shot notifications from the engine.
 #[derive(Debug, Clone, PartialEq)]
 pub enum EngineEvent {
+    /// The other PC changed one of our settings (allowed by the user): the UI
+    /// applies it exactly like a local change, so it is saved and shown.
+    RemoteSet(crate::remote::RemoteSet),
     /// Pairing confirmed on both sides: the UI stores this in `config.toml`.
     Paired(PairedPeer),
     /// Something the user should know once (e.g. "Microfoon bezet:
@@ -298,6 +311,10 @@ pub enum UiCommand {
     AddFirewallRule,
     /// The UI is exiting; stop everything.
     Quit,
+    /// "Andere pc mag mijn instellingen wijzigen".
+    SetAllowRemote(bool),
+    /// Change a setting on the other PC.
+    Remote(crate::remote::RemoteSet),
 }
 
 /// What the UI needs from the engine. Implemented by [`EngineLink`] (the
@@ -656,6 +673,7 @@ impl MockSim {
                 self.total_t = 0.0;
             }
             UiCommand::Quit => self.quit = true,
+            UiCommand::SetAllowRemote(_) | UiCommand::Remote(_) => {}
         }
     }
 

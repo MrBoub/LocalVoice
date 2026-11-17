@@ -20,6 +20,9 @@ pub(crate) struct Form {
     /// (message, is_error)
     hotkey_msg: Option<(String, bool)>,
     confirm_forget: bool,
+    /// Slider values being dragged for the other PC (sent when released).
+    remote_volume: Option<f32>,
+    remote_sensitivity: Option<f32>,
 }
 
 impl Form {
@@ -28,6 +31,8 @@ impl Form {
             hotkey_text: config.hotkey.clone(),
             hotkey_msg: None,
             confirm_forget: false,
+            remote_volume: None,
+            remote_sensitivity: None,
         }
     }
 }
@@ -205,7 +210,24 @@ fn draw(sh: &mut Shell, ui: &mut egui::Ui) {
             ui.label("Sneltoets dempen");
             hotkey_field(sh, ui);
             ui.end_row();
+
+            ui.label("Op afstand");
+            let mut allow = sh.config.allow_remote_control;
+            if ui
+                .checkbox(&mut allow, "Andere pc mag mijn instellingen wijzigen")
+                .on_hover_text("Laat de gekoppelde pc je volume, gevoeligheid, apparaten en lage-latency modus aanpassen.")
+                .changed()
+            {
+                sh.edit_config(|c| c.allow_remote_control = allow);
+                sh.send(UiCommand::SetAllowRemote(allow));
+            }
+            ui.end_row();
         });
+
+    if let Some(remote) = sh.snapshot.remote.clone() {
+        ui.add_space(8.0);
+        remote_section(sh, ui, &remote);
+    }
 
     ui.add_space(8.0);
     egui::CollapsingHeader::new("Statistieken")
@@ -248,6 +270,129 @@ fn draw(sh: &mut Shell, ui: &mut egui::Ui) {
     ui.add_space(12.0);
     ui.separator();
     forget_section(sh, ui);
+}
+
+/// "Andere pc": view and change the paired PC's settings (M9).
+fn remote_section(sh: &mut Shell, ui: &mut egui::Ui, remote: &crate::ui_model::RemoteView) {
+    use crate::remote::RemoteSet;
+    let st = &remote.state;
+    let to_ui = |l: &[crate::remote::RemoteDevice]| {
+        l.iter()
+            .map(|d| AudioDevice::new(d.id.clone(), d.name.clone()))
+            .collect::<Vec<_>>()
+    };
+    egui::CollapsingHeader::new("Andere pc")
+        .default_open(true)
+        .show(ui, |ui| {
+            if !st.allow_remote {
+                ui.colored_label(
+                    WARN,
+                    "De andere pc staat wijzigen niet toe (vinkje 'Op afstand' op die pc).",
+                );
+            }
+            ui.add_enabled_ui(st.allow_remote, |ui| {
+                egui::Grid::new("remote-grid")
+                    .num_columns(2)
+                    .min_col_width(130.0)
+                    .spacing([12.0, 10.0])
+                    .show(ui, |ui| {
+                        ui.label("Volume");
+                        let mut v = sh.form.remote_volume.unwrap_or(st.volume);
+                        let r = ui.add(
+                            egui::Slider::new(&mut v, 0.0..=VOLUME_MAX)
+                                .custom_formatter(|v, _| format!("{:.0} %", v * 100.0)),
+                        );
+                        if r.changed() {
+                            sh.form.remote_volume = Some(v);
+                        }
+                        if r.drag_stopped() || (r.changed() && !r.dragged()) {
+                            sh.send(UiCommand::Remote(RemoteSet::Volume { value: v }));
+                        }
+                        if !r.dragged() && (st.volume - v).abs() < 1e-3 {
+                            sh.form.remote_volume = None;
+                        }
+                        ui.end_row();
+
+                        ui.label("Gevoeligheid");
+                        let mut g = sh.form.remote_sensitivity.unwrap_or(st.sensitivity);
+                        let r = ui.add(egui::Slider::new(&mut g, -1.0..=1.0).custom_formatter(
+                            |v, _| format!("{:+.0} dB", v * SENSITIVITY_DB_SPAN as f64),
+                        ));
+                        if r.changed() {
+                            sh.form.remote_sensitivity = Some(g);
+                        }
+                        if r.drag_stopped() || (r.changed() && !r.dragged()) {
+                            sh.send(UiCommand::Remote(RemoteSet::Sensitivity { value: g }));
+                        }
+                        if !r.dragged() && (st.sensitivity - g).abs() < 1e-3 {
+                            sh.form.remote_sensitivity = None;
+                        }
+                        ui.end_row();
+
+                        ui.label("Microfoon");
+                        let caps = to_ui(&remote.devices.capture);
+                        if let Some(new) = device_combo(ui, "r-mic", &st.capture_device, &caps) {
+                            sh.send(UiCommand::Remote(RemoteSet::Devices {
+                                capture: new,
+                                render: st.render_device.clone(),
+                            }));
+                        }
+                        ui.end_row();
+
+                        ui.label("Uitvoer");
+                        let rens = to_ui(&remote.devices.render);
+                        if let Some(new) = device_combo(ui, "r-out", &st.render_device, &rens) {
+                            sh.send(UiCommand::Remote(RemoteSet::Devices {
+                                capture: st.capture_device.clone(),
+                                render: new,
+                            }));
+                        }
+                        ui.end_row();
+
+                        ui.label("Lage-latency modus");
+                        let mut on = st.low_latency;
+                        if ui.checkbox(&mut on, "Aan (exclusive mode)").changed() {
+                            sh.send(UiCommand::Remote(RemoteSet::LowLatency { on }));
+                        }
+                        ui.end_row();
+                    });
+            });
+            let s = &st.stats;
+            ui.add_space(4.0);
+            egui::Grid::new("remote-stats")
+                .num_columns(2)
+                .min_col_width(130.0)
+                .striped(true)
+                .show(ui, |ui| {
+                    let mut row = |k: &str, v: String| {
+                        ui.label(k);
+                        ui.add(egui::Label::new(RichText::new(v).monospace()).wrap());
+                        ui.end_row();
+                    };
+                    row("Latency (mond tot oor)", format!("{:.1} ms", s.latency_ms));
+                    row(
+                        "Gate",
+                        format!(
+                            "{}, mic {:.0} dB, ruisvloer {:.0} dB",
+                            if s.gate_open { "open" } else { "dicht" },
+                            s.mic_db,
+                            s.floor_db
+                        ),
+                    );
+                    row(
+                        "Periodes (mic / headset)",
+                        format!("{:.2} / {:.2} ms", s.capture_period_ms, s.render_period_ms),
+                    );
+                    row(
+                        "Exclusive mode actief",
+                        if s.exclusive { "ja" } else { "nee" }.into(),
+                    );
+                    row(
+                        "Underruns / verlies",
+                        format!("{} / {:.2} %", s.underruns, s.loss_percent),
+                    );
+                });
+        });
 }
 
 /// Plain-text copy of the statistics panel plus the settings that matter.

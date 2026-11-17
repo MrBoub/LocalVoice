@@ -73,6 +73,8 @@ pub struct Config {
     pub start_with_windows: bool,
     /// The paired partner, if any.
     pub paired_peer: Option<PairedPeer>,
+    /// "Andere pc mag mijn instellingen wijzigen" (remote settings, M9).
+    pub allow_remote_control: bool,
 }
 
 impl Default for Config {
@@ -86,6 +88,7 @@ impl Default for Config {
             hotkey: DEFAULT_HOTKEY.to_string(),
             start_with_windows: false,
             paired_peer: None,
+            allow_remote_control: true,
         }
     }
 }
@@ -566,6 +569,7 @@ mod tests {
                 public_key_hex: KEY.into(),
                 display_name: "SPEL-PC \"2\"".into(),
             }),
+            allow_remote_control: false,
         }
     }
 

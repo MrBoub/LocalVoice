@@ -39,8 +39,8 @@ use crate::link::{Action, Link, LinkConfig, LinkStatus};
 use crate::playout::{Playout, SAFETY};
 use crate::protocol::{
     decode_audio_plain, encode_audio_plain, Beacon, Fingerprint, Frame, Header, PacketType,
-    AUDIO_PLAIN_LEN, BEACON_PACKET_LEN, CONTROL_KEEPALIVE, CONTROL_PLAIN_LEN, FRAME_SAMPLES,
-    HEADER_LEN, PORT, SAMPLE_RATE,
+    AUDIO_PLAIN_LEN, BEACON_PACKET_LEN, CONTROL_KEEPALIVE, CONTROL_MAGIC, CONTROL_PLAIN_LEN,
+    FRAME_SAMPLES, HEADER_LEN, MAX_CONTROL_LEN, PORT, SAMPLE_RATE,
 };
 
 /// Largest datagram we ever send or accept.
@@ -214,6 +214,8 @@ struct Shared {
     gate_level_db: AtomicU32,
     state: Mutex<EngineState>,
     stats: Stats,
+    /// Control messages received from the peer, for the app to poll.
+    control_in: Mutex<std::collections::VecDeque<Vec<u8>>>,
 }
 
 impl Shared {
@@ -252,6 +254,7 @@ impl ActiveCache {
 }
 
 enum Cmd {
+    SendControl(Vec<u8>),
     StartPairing,
     ConfirmPairing(bool),
     ForgetPairing,
@@ -330,6 +333,7 @@ impl Engine {
                 notice: None,
             }),
             stats: Stats::default(),
+            control_in: Mutex::new(std::collections::VecDeque::new()),
         });
 
         let (cmd_tx, cmd_rx) = mpsc::channel();
@@ -399,6 +403,17 @@ impl Engine {
     pub fn network_changed(&self) {
         let _ = self.cmd.send(Cmd::NetworkChanged);
     }
+    /// Sends an application control message (remote settings) to the peer,
+    /// encrypted over the current session. Dropped if not connected.
+    pub fn send_control(&self, body: Vec<u8>) {
+        let _ = self.cmd.send(Cmd::SendControl(body));
+    }
+
+    /// Next control message received from the peer, if any.
+    pub fn poll_control(&self) -> Option<Vec<u8>> {
+        self.shared.control_in.lock().unwrap().pop_front()
+    }
+
     pub fn set_beacon_targets(&self, targets: Vec<SocketAddr>) {
         let _ = self.cmd.send(Cmd::SetBeaconTargets(targets));
     }
@@ -845,6 +860,7 @@ impl NetThread {
             Cmd::NetworkChanged => self.link.on_network_change(now),
             Cmd::SetBeaconTargets(t) => self.targets = t,
             Cmd::NewRing(p) => self.ring = Some(p),
+            Cmd::SendControl(body) => self.send_control(&body),
         }
     }
 
@@ -900,7 +916,8 @@ impl NetThread {
                 let Some(t) = self.transport.clone() else {
                     return;
                 };
-                let mut plain = [0u8; AUDIO_PLAIN_LEN];
+                // MAX_CONTROL_LEN (1200) > AUDIO_PLAIN_LEN (490): one buffer fits both.
+                let mut plain = [0u8; MAX_CONTROL_LEN];
                 let Ok(len) = t.open_checked(&mut self.replay, header.counter, payload, &mut plain)
                 else {
                     self.shared.stats.rejected.fetch_add(1, Ordering::Relaxed);
@@ -909,12 +926,53 @@ impl NetThread {
                 let plain = &plain[..len];
                 let ok = match header.kind {
                     PacketType::Audio => self.on_audio(plain),
-                    _ => plain.len() == CONTROL_PLAIN_LEN,
+                    _ => self.on_control(plain),
                 };
                 if ok {
                     self.link.on_packet_from_peer(now, from);
                 }
             }
+        }
+    }
+
+    /// Keepalive, or a marked control message for the app (remote settings).
+    fn on_control(&mut self, plain: &[u8]) -> bool {
+        if plain.len() == CONTROL_PLAIN_LEN {
+            return plain[0] == CONTROL_KEEPALIVE;
+        }
+        if plain.len() == AUDIO_PLAIN_LEN || !plain.starts_with(&CONTROL_MAGIC) {
+            return false;
+        }
+        let mut q = self.shared.control_in.lock().unwrap();
+        if q.len() < 32 {
+            q.push_back(plain[CONTROL_MAGIC.len()..].to_vec());
+        }
+        true
+    }
+
+    /// Encrypts and sends a control message to the current peer.
+    fn send_control(&mut self, body: &[u8]) {
+        let (Some(t), Some(addr)) = (self.transport.clone(), self.peer_addr) else {
+            return;
+        };
+        let mut plain = Vec::with_capacity(CONTROL_MAGIC.len() + body.len());
+        plain.extend_from_slice(&CONTROL_MAGIC);
+        plain.extend_from_slice(body);
+        if plain.len() > MAX_CONTROL_LEN || plain.len() == AUDIO_PLAIN_LEN {
+            crate::logfile::line(format!(
+                "control-bericht te groot ({} bytes), niet verstuurd",
+                plain.len()
+            ));
+            return;
+        }
+        let mut pkt = vec![0u8; HEADER_LEN + plain.len() + TAG_LEN];
+        if let Ok((counter, len)) = t.seal_next(&plain, &mut pkt[HEADER_LEN..]) {
+            Header {
+                kind: PacketType::Control,
+                counter,
+            }
+            .write(&mut pkt);
+            self.send(&pkt[..HEADER_LEN + len], addr);
         }
     }
 

@@ -29,9 +29,10 @@ use crate::platform::instance::{notify_existing, SingleInstance};
 use crate::platform::power::{SystemEvent, SystemWatcher};
 use crate::platform::{autostart, firewall};
 use crate::protocol::Fingerprint;
+use crate::remote::{self, RemoteDevices, RemoteMsg, RemoteState, RemoteStats};
 use crate::ui_model::{
     engine_link, AudioDevice, EngineEvent, EngineSide, EngineStats, EngineStatus, PairingPrompt,
-    PairingState, UiCommand, UiSnapshot,
+    PairingState, RemoteView, UiCommand, UiSnapshot,
 };
 
 /// Wait this long after the last power/IP event before reconnecting.
@@ -93,6 +94,13 @@ pub fn run() -> Result<(), String> {
     log_devices(&engine.state());
 
     let (capture, render) = WasapiBackend::list_devices();
+    let local = LocalSettings {
+        allow_remote: cfg.allow_remote_control,
+        volume: cfg.volume,
+        sensitivity: cfg.sensitivity,
+        low_latency: cfg.low_latency_mode,
+    };
+    let lists = (capture.clone(), render.clone());
     let initial = UiSnapshot {
         capture_devices: devices(capture),
         render_devices: devices(render),
@@ -105,7 +113,7 @@ pub fn run() -> Result<(), String> {
         let quit = quit.clone();
         thread::Builder::new()
             .name("control".into())
-            .spawn(move || Control::new(engine, backend, side, paired).run(&quit))
+            .spawn(move || Control::new(engine, backend, side, paired, local, lists).run(&quit))
             .map_err(|e| e.to_string())?
     };
 
@@ -149,7 +157,25 @@ struct Control {
     last_paired: Option<[u8; 32]>,
     last_audio_try: Instant,
     network_event_at: Option<Instant>,
+    /// Our own settings as the other PC should see them (mirrors config).
+    local: LocalSettings,
+    /// Our device lists (WASAPI), cached.
+    lists: (Vec<DeviceEntry>, Vec<DeviceEntry>),
+    remote: Option<RemoteView>,
+    last_state_sent: Instant,
+    devices_sent_at: Option<Instant>,
 }
+
+/// The settings the other PC can see and change (M9).
+struct LocalSettings {
+    allow_remote: bool,
+    volume: f32,
+    sensitivity: f32,
+    low_latency: bool,
+}
+
+const REMOTE_STATE_EVERY: Duration = Duration::from_secs(1);
+const REMOTE_DEVICES_EVERY: Duration = Duration::from_secs(15);
 
 impl Control {
     fn new(
@@ -157,8 +183,15 @@ impl Control {
         backend: WasapiBackend,
         side: EngineSide,
         paired: Option<[u8; 32]>,
+        local: LocalSettings,
+        lists: (Vec<DeviceEntry>, Vec<DeviceEntry>),
     ) -> Self {
         Control {
+            local,
+            lists,
+            remote: None,
+            last_state_sent: Instant::now(),
+            devices_sent_at: None,
             engine,
             watched: Watched::default(),
             last_link: None,
@@ -216,11 +249,7 @@ impl Control {
                 }
             }
             if list_changed && !device_changed {
-                let (c, r) = WasapiBackend::list_devices();
-                self.side.update(|s| {
-                    s.capture_devices = devices(c);
-                    s.render_devices = devices(r);
-                });
+                self.refresh_device_lists();
             }
             let died = !self.engine.audio_alive();
             if (device_changed || died) && self.last_audio_try.elapsed() >= AUDIO_RETRY {
@@ -234,14 +263,11 @@ impl Control {
                 }
                 device_changed = false;
                 self.restart_audio();
-                let (c, r) = WasapiBackend::list_devices();
-                self.side.update(|s| {
-                    s.capture_devices = devices(c);
-                    s.render_devices = devices(r);
-                });
+                self.refresh_device_lists();
             }
 
             self.publish();
+            self.remote_tick();
             thread::sleep(Duration::from_millis(100));
         }
         self.engine.stop();
@@ -282,6 +308,105 @@ impl Control {
         }
     }
 
+    fn refresh_device_lists(&mut self) {
+        self.lists = WasapiBackend::list_devices();
+        let (c, r) = (devices(self.lists.0.clone()), devices(self.lists.1.clone()));
+        self.side.update(|s| {
+            s.capture_devices = c;
+            s.render_devices = r;
+        });
+        self.devices_sent_at = None; // tell the other PC on the next tick
+    }
+
+    /// Remote settings (M9): exchange state with the other PC, apply its
+    /// changes if allowed. Runs on the control thread at 10 Hz.
+    fn remote_tick(&mut self) {
+        let st = self.engine.state();
+        if st.link != LinkStatus::Connected {
+            while self.engine.poll_control().is_some() {}
+            self.devices_sent_at = None;
+            if self.remote.take().is_some() {
+                self.side.update(|s| s.remote = None);
+            }
+            return;
+        }
+        while let Some(body) = self.engine.poll_control() {
+            let Some(msg) = remote::decode(&body) else {
+                continue;
+            };
+            match msg {
+                RemoteMsg::State { state } => {
+                    self.remote.get_or_insert_with(Default::default).state = state
+                }
+                RemoteMsg::Devices { devices } => {
+                    self.remote.get_or_insert_with(Default::default).devices = devices
+                }
+                RemoteMsg::RequestDevices => self.devices_sent_at = None,
+                RemoteMsg::Set { change } => {
+                    if self.local.allow_remote {
+                        crate::logfile::line(format!("Wijziging door andere pc: {change:?}"));
+                        self.side.emit(EngineEvent::RemoteSet(change));
+                    } else {
+                        crate::logfile::line(format!(
+                            "Wijziging door andere pc geweigerd (niet toegestaan): {change:?}"
+                        ));
+                    }
+                }
+            }
+        }
+        if self.last_state_sent.elapsed() >= REMOTE_STATE_EVERY {
+            self.last_state_sent = Instant::now();
+            let snap = self.engine.snapshot();
+            let total = snap.received + snap.concealed;
+            let state = RemoteState {
+                allow_remote: self.local.allow_remote,
+                volume: self.local.volume,
+                sensitivity: self.local.sensitivity,
+                low_latency: self.local.low_latency,
+                capture_device: self.backend.capture_device.clone(),
+                render_device: self.backend.render_device.clone(),
+                stats: RemoteStats {
+                    latency_ms: snap.latency_ms(),
+                    gate_open: snap.gate_open,
+                    mic_db: snap.gate_level_db,
+                    floor_db: snap.gate_floor_db,
+                    underruns: snap.underruns,
+                    loss_percent: if total > 0 {
+                        snap.concealed as f32 * 100.0 / total as f32
+                    } else {
+                        0.0
+                    },
+                    exclusive: st
+                        .capture
+                        .as_ref()
+                        .is_some_and(|i| i.low_latency && i.period_frames == i.buffer_frames),
+                    capture_period_ms: st.capture.as_ref().map_or(0.0, |i| i.period_ms()),
+                    render_period_ms: st.render.as_ref().map_or(0.0, |i| i.period_ms()),
+                },
+            };
+            if let Some(body) = remote::encode(&RemoteMsg::State { state }) {
+                self.engine.send_control(body);
+            }
+        }
+        if self
+            .devices_sent_at
+            .is_none_or(|t| t.elapsed() >= REMOTE_DEVICES_EVERY)
+        {
+            self.devices_sent_at = Some(Instant::now());
+            let pairs = |l: &[DeviceEntry]| {
+                l.iter()
+                    .map(|d| (d.id.clone(), d.name.clone()))
+                    .collect::<Vec<_>>()
+            };
+            let devices = RemoteDevices::fitting(pairs(&self.lists.0), pairs(&self.lists.1));
+            if let Some(body) = remote::encode(&RemoteMsg::Devices { devices }) {
+                self.engine.send_control(body);
+            }
+        }
+        let view = self.remote.clone();
+        self.side.update(|s| s.remote = view);
+    }
+
     fn restart_audio(&mut self) {
         self.last_audio_try = Instant::now();
         self.backend.clear_error();
@@ -312,8 +437,14 @@ impl Control {
             UiCommand::ToggleMute => {
                 self.engine.toggle_mute();
             }
-            UiCommand::SetVolume(v) => self.engine.set_volume(v),
-            UiCommand::SetSensitivity(s) => self.engine.set_sensitivity(s),
+            UiCommand::SetVolume(v) => {
+                self.local.volume = v;
+                self.engine.set_volume(v);
+            }
+            UiCommand::SetSensitivity(s) => {
+                self.local.sensitivity = s;
+                self.engine.set_sensitivity(s);
+            }
             UiCommand::SetDevices { capture, render } => {
                 self.backend.capture_device = capture;
                 self.backend.render_device = render;
@@ -321,6 +452,7 @@ impl Control {
             }
             UiCommand::SetLowLatency(on) => {
                 self.backend.low_latency = on;
+                self.local.low_latency = on;
                 self.restart_audio();
             }
             UiCommand::StartPairing => self.engine.start_pairing(),
@@ -357,6 +489,13 @@ impl Control {
                 });
             }
             UiCommand::Quit => {}
+            UiCommand::SetAllowRemote(on) => self.local.allow_remote = on,
+            UiCommand::Remote(change) => {
+                crate::logfile::line(format!("Wijziging naar andere pc: {change:?}"));
+                if let Some(body) = remote::encode(&RemoteMsg::Set { change }) {
+                    self.engine.send_control(body);
+                }
+            }
         }
     }
 

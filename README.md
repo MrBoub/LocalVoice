@@ -20,7 +20,8 @@ Volledig ontwerp: [`spec-localvoice.md`](spec-localvoice.md).
 | M5 | Tray, sneltoets, instellingen | 🧪 alleen type-gecheckt, nog nooit gedraaid |
 | M6 | Noise gate + slimme demping | ✅ unit tests / 🧪 hardware |
 | M7 | Device hot-swap + firewall-helper | 🧪 alleen type-gecheckt |
-| M8 | Lage-latency modus, autostart | 🧪 alleen type-gecheckt |
+| M8 | Lage-latency modus, autostart | ✅ exclusive getest op hardware / 🧪 autostart |
+| M9 | Instellingen van de andere pc op afstand | ✅ unit + integratietest / 🧪 hardware |
 
 ✅ = automatisch getest (unit tests en/of zelftest-harnas), 🧪 = moet nog op echte Windows-pc's getest worden.
 
@@ -43,6 +44,8 @@ Het artifact bevat twee bestanden uit dezelfde code:
 | `.\LocalVoiceCli.exe --console` | De echte engine zonder venster, statistieken in de terminal |
 | `.\LocalVoiceCli.exe --console --pair` | ... en meteen koppelen (op beide pc's binnen 60 s starten) |
 | `.\LocalVoiceCli.exe --loopback` | Microfoon → eigen headset (latency van je eigen hardware) |
+
+**Instellingen op afstand:** in het instellingenvenster staat, zodra de pc's verbonden zijn, de sectie **Andere pc** met de schuiven, apparaten, lage-latency modus en live statistieken van de andere pc. Wijzigen kan alleen als op die pc het vinkje **Op afstand → Andere pc mag mijn instellingen wijzigen** aan staat (standaard aan). Een wijziging wordt op die pc opgeslagen en daar gemeld.
 
 **Logbestand:** `%APPDATA%\LocalVoice\localvoice.log` (max 1 MB, daarna `localvoice.log.1`). Bevat start, gekozen apparaten, verbindingen, meldingen, elke tik/underrun/verlies met tijdstip, en elke minuut de statistieken. In het instellingenvenster: **Statistieken → Logmap openen** en **Statistieken kopiëren**.
 

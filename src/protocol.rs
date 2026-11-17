@@ -258,6 +258,15 @@ pub const AUDIO_PLAIN_LEN: usize = 8 + AUDIO_PAYLOAD_LEN;
 /// Plaintext of an encrypted control packet: one opcode byte.
 pub const CONTROL_PLAIN_LEN: usize = 1;
 pub const CONTROL_KEEPALIVE: u8 = 0x01;
+/// Larger control messages (remote settings, M9) start with this marker.
+/// The header type byte is not authenticated, so this marker (plus a length
+/// that never equals an audio packet) is what makes a decrypted plaintext a
+/// control message: a relabelled audio packet can never parse as one.
+pub const CONTROL_MAGIC: [u8; 4] = *b"LVC1";
+/// Max plaintext of a control message including the marker (fits one
+/// Ethernet frame after header + tag).
+pub const MAX_CONTROL_LEN: usize = 1200;
+const _: () = assert!(MAX_CONTROL_LEN > AUDIO_PLAIN_LEN);
 
 pub fn encode_audio_plain(
     seq: u64,

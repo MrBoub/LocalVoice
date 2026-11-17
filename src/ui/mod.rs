@@ -145,6 +145,7 @@ pub fn run_ui(engine: impl EngineHandle + 'static, config_path: PathBuf) -> Resu
     install_handlers(&waker, &commands, &hotkeys);
 
     let snapshot = engine.snapshot();
+    let _ = commands.send(UiCommand::SetAllowRemote(config.allow_remote_control));
     let tray = match tray::Tray::new() {
         Ok(t) => t,
         Err(e) => {
@@ -309,6 +310,37 @@ impl Shell {
     }
 
     /// Change a setting: mutate the config and schedule a save.
+    /// A change made by the other PC: applied exactly like a local edit, so
+    /// it is saved and the window shows the new value.
+    fn apply_remote(&mut self, change: crate::remote::RemoteSet) {
+        use crate::remote::RemoteSet;
+        match change {
+            RemoteSet::Volume { value } => {
+                self.edit_config(|c| c.volume = value);
+                self.send(UiCommand::SetVolume(value));
+            }
+            RemoteSet::Sensitivity { value } => {
+                self.edit_config(|c| c.sensitivity = value);
+                self.send(UiCommand::SetSensitivity(value));
+            }
+            RemoteSet::Devices { capture, render } => {
+                self.edit_config(|c| {
+                    c.capture_device = capture.clone();
+                    c.render_device = render.clone();
+                });
+                self.send(UiCommand::SetDevices { capture, render });
+            }
+            RemoteSet::LowLatency { on } => {
+                self.edit_config(|c| c.low_latency_mode = on);
+                self.send(UiCommand::SetLowLatency(on));
+            }
+        }
+        self.notice = Some((
+            "Instelling gewijzigd door de andere pc.".into(),
+            Instant::now(),
+        ));
+    }
+
     pub(crate) fn edit_config(&mut self, f: impl FnOnce(&mut Config)) {
         f(&mut self.config);
         self.dirty_since.get_or_insert_with(Instant::now);
@@ -381,6 +413,7 @@ impl Shell {
                     self.save_now();
                 }
                 EngineEvent::Notice(text) => self.notice = Some((text, Instant::now())),
+                EngineEvent::RemoteSet(change) => self.apply_remote(change),
             }
         }
         self.snapshot = self.engine.snapshot();

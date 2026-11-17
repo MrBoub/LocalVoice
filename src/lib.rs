@@ -16,6 +16,7 @@ pub mod logfile;
 pub mod platform;
 pub mod playout;
 pub mod protocol;
+pub mod remote;
 #[cfg(windows)]
 pub mod ui;
 pub mod ui_model;
