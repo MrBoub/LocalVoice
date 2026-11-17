@@ -6,8 +6,8 @@
 //!
 //! * **Buffer target** – the controller regulates the *minimum* buffer fill
 //!   seen over each 0.5 s window (the trough) towards a target of
-//!   `SAFETY + queue margin + min(remote capture period, local render
-//!   period) + headroom`. The queue margin is how much more than one period
+//!   `JITTER_RESERVE + queue margin + min(remote capture period, local
+//!   render period) + headroom`. The queue margin is how much more than one period
 //!   a render event has recently asked for (at most `SAFETY`): 0 for an
 //!   exclusive-mode device, which always asks for exactly one period.
 //!   The period term covers the moment, once per clock-beat cycle, where a
@@ -27,8 +27,15 @@
 use crate::jitter::{JitterBuffer, Pop};
 use crate::protocol::{Frame, FRAME_SAMPLES, SAMPLE_RATE};
 
-/// Samples kept in reserve at the buffer's lowest point (2 ms).
+/// Device-queue margin: the render callback keeps one period plus this much
+/// queued in a shared-mode device (2 ms).
 pub const SAFETY: usize = SAMPLE_RATE as usize / 500;
+/// Samples kept in reserve at the buffer's lowest point for timing jitter
+/// (thread wake-ups, network): 1 ms. Measured scheduler lateness on the
+/// user's PCs is 0.6-1 ms and on a wired LAN the network adds < 0.1 ms;
+/// bigger hiccups raise `headroom` (underrun) or insert a stall (near-empty
+/// dip), so the reserve adapts upward on its own.
+pub const JITTER_RESERVE: usize = SAMPLE_RATE as usize / 1000;
 /// Upper limit for underrun-driven extra headroom (20 ms).
 const MAX_HEADROOM: f64 = SAMPLE_RATE as f64 / 50.0;
 /// Headroom decay: 1 ms per 5 minutes, expressed per controller window.
@@ -215,12 +222,12 @@ impl Playout {
     /// sender's burst. That event still takes up to one render period plus
     /// whatever the device queue is short of (up to `SAFETY` with
     /// [`render_request`]) from the buffer, so the trough must cover
-    /// `min(burst, period)`, that queue margin *and* a safety margin. With
+    /// `min(burst, period)`, that queue margin *and* a jitter reserve. With
     /// only one margin, precise timers (found on a quiet Windows PC) ran it
     /// dry. The queue margin is measured: an exclusive-mode device always
     /// asks for exactly one period and needs none.
     pub fn target(&self) -> usize {
-        SAFETY
+        JITTER_RESERVE
             + self.queue_margin()
             + self.remote_period.min(self.render_period)
             + self.headroom as usize
@@ -407,11 +414,11 @@ impl Playout {
         let target = self.target();
         self.stats.target = target;
         self.stats.headroom = self.headroom as usize;
-        if self.primed && trough < SAFETY && self.stall_pending == 0 {
+        if self.primed && trough < JITTER_RESERVE && self.stall_pending == 0 {
             // Dangerously close to empty (a dip the slow controller cannot
             // catch in time): insert silence in the next pause. Dips down to
             // the target minus one period are expected and left alone.
-            self.stall_pending = (2 * SAFETY - trough).div_ceil(FRAME_SAMPLES);
+            self.stall_pending = (2 * JITTER_RESERVE - trough).div_ceil(FRAME_SAMPLES);
             self.skip_pending = 0;
             // A near-empty dip means the reserve was too small (wireless
             // headsets deliver mic audio in irregular bursts): add 1 ms, so we
@@ -700,7 +707,7 @@ mod tests {
         p.set_render_period(144);
         let f = [100i16; FRAME_SAMPLES];
         p.push(0, 240, &f);
-        assert_eq!(p.target(), 2 * SAFETY + 144);
+        assert_eq!(p.target(), JITTER_RESERVE + SAFETY + 144);
         let mut out = [0i16; 144];
         let mut seq = 1;
         for _ in 0..(3 * SAMPLE_RATE as usize / 144) {
@@ -712,7 +719,7 @@ mod tests {
         }
         assert_eq!(p.stats.underruns, 0);
         // Constant one-period requests for > 2 s: the margin is gone.
-        assert_eq!(p.target(), SAFETY + 144);
+        assert_eq!(p.target(), JITTER_RESERVE + 144);
     }
 
     #[test]
@@ -725,7 +732,7 @@ mod tests {
         // 0.1% of the packets are lost; each may cost at most one glitch.
         let lost = 1800.0 * (SAMPLE_RATE as f64 / FRAME_SAMPLES as f64) * 0.001;
         assert!(((r.underruns_after_warmup + r.concealed) as f64) < 1.4 * lost);
-        // Target is 2*SAFETY + 10 ms = 14 ms; one extra burst plus skip slack on top.
+        // Target is 1 + 2 + 10 ms = 13 ms; one extra burst plus skip slack on top.
         assert!(r.max_trough_ms_after_warmup < 27.0);
     }
 

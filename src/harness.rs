@@ -29,6 +29,7 @@ use crate::audio::sim::{Signal, SimBackend, SimDevice, RATE};
 use crate::crypto::Identity;
 use crate::engine::{Engine, EngineConfig, PairingUi, Snapshot};
 use crate::link::LinkStatus;
+use crate::playout::{JITTER_RESERVE, SAFETY};
 use crate::protocol::FRAME_MS;
 
 // ---------------------------------------------------------------------------
@@ -560,7 +561,8 @@ pub fn run(s: &Scenario) -> Result<ScenarioReport, String> {
     }
     let expected_tones = ((s.seconds - s.warmup_s) as usize).saturating_sub(2 + s.missing_tones_ok);
     // How late the OS woke our simulated devices, versus what the jitter
-    // buffer is designed to absorb (2 x 2 ms margin + the smallest period).
+    // buffer is designed to absorb (jitter reserve + queue margin + the
+    // smallest period).
     let late = [a_to_b.sched_late_ms, b_to_a.sched_late_ms]
         .iter()
         .flat_map(|(x, y)| [*x, *y])
@@ -569,7 +571,7 @@ pub fn run(s: &Scenario) -> Result<ScenarioReport, String> {
         .iter()
         .map(|d| d.period as f64 / 48.0)
         .fold(f64::INFINITY, f64::min);
-    let absorbable_ms = 4.0 + min_period_ms;
+    let absorbable_ms = (JITTER_RESERVE + SAFETY) as f64 / 48.0 + min_period_ms;
     let mut timing_misses = Vec::new();
     for (name, r) in [("A→B", &a_to_b), ("B→A", &b_to_a)] {
         if r.tones_analysed < expected_tones {
