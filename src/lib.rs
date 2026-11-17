@@ -15,6 +15,7 @@ pub mod jitter;
 pub mod latency_model;
 pub mod link;
 pub mod logfile;
+pub mod measure;
 pub mod platform;
 pub mod playout;
 pub mod protocol;

@@ -94,6 +94,10 @@ pub struct SimBackend {
     /// Worst wake-up lateness of the capture thread, ms.
     pub capture_max_late_ms: Arc<Mutex<f64>>,
     pub recording: Arc<Mutex<Recording>>,
+    /// Sample index (on the capture clock, see `capture_start`) of the first
+    /// sample delivered by the current capture stream: sample `k` of what
+    /// the session received was taken at index `capture_first + k`.
+    pub capture_first: Arc<Mutex<Option<u64>>>,
 }
 
 impl SimBackend {
@@ -105,7 +109,14 @@ impl SimBackend {
             capture_start: Arc::new(Mutex::new(None)),
             capture_max_late_ms: Arc::new(Mutex::new(0.0)),
             recording: Arc::new(Mutex::new(Recording::default())),
+            capture_first: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// Replaces what the microphone hears (e.g. a signal that reads this
+    /// backend's own `recording`: an acoustic loop from headset to mic).
+    pub fn set_signal(&self, signal: Box<dyn Signal>) {
+        *self.signal.lock().unwrap() = signal;
     }
 }
 
@@ -138,6 +149,7 @@ impl AudioBackend for SimBackend {
         let dev = self.capture.clone();
         let start_slot = self.capture_start.clone();
         let late_slot = self.capture_max_late_ms.clone();
+        let first_slot = self.capture_first.clone();
         let handle = thread::Builder::new()
             .name("sim-capture".into())
             .spawn(move || {
@@ -150,6 +162,7 @@ impl AudioBackend for SimBackend {
                     .get_or_insert((Instant::now(), rate))
                     .0;
                 let mut n = (t0.elapsed().as_secs_f64() * rate / period as f64).ceil() as u64;
+                *first_slot.lock().unwrap() = Some(n * period);
                 let mut max_late = 0.0f64;
                 while !stop.load(Ordering::Relaxed) {
                     // Period n is complete once its last sample has been taken.

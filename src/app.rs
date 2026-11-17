@@ -24,6 +24,7 @@ use crate::config::{self, encode_hex32, PairedPeer};
 use crate::crypto::{fingerprint, DpapiKeyStore, Identity};
 use crate::engine::{Engine, EngineConfig, EngineState, PairingUi};
 use crate::link::LinkStatus;
+use crate::measure;
 use crate::platform::device_notify::{DeviceEvent, DeviceWatcher};
 use crate::platform::instance::{notify_existing, SingleInstance};
 use crate::platform::power::{SystemEvent, SystemWatcher};
@@ -336,6 +337,10 @@ impl Control {
             let Some(msg) = remote::decode(&body) else {
                 continue;
             };
+            // Round-trip measurement (both roles).
+            if measure::dispatch(&self.engine, self.local.allow_remote, None, &msg) {
+                continue;
+            }
             match msg {
                 RemoteMsg::State { state } => {
                     self.remote.get_or_insert_with(Default::default).state = state
@@ -345,7 +350,11 @@ impl Control {
                 }
                 RemoteMsg::RequestDevices => self.devices_sent_at = None,
                 RemoteMsg::Set { change } => {
-                    if self.local.allow_remote {
+                    if let Some(why) = measure::set_blocked(&self.engine) {
+                        crate::logfile::line(format!(
+                            "Wijziging door andere pc geweigerd ({why}): {change:?}"
+                        ));
+                    } else if self.local.allow_remote {
                         crate::logfile::line(format!("Wijziging door andere pc: {change:?}"));
                         self.side.emit(EngineEvent::RemoteSet(change));
                     } else {
@@ -354,6 +363,9 @@ impl Control {
                         ));
                     }
                 }
+                RemoteMsg::MeasureStart { .. }
+                | RemoteMsg::MeasureReply { .. }
+                | RemoteMsg::MeasureStop { .. } => {}
             }
         }
         if self.last_state_sent.elapsed() >= REMOTE_STATE_EVERY {
@@ -385,6 +397,8 @@ impl Control {
                     capture_period_ms: st.capture.as_ref().map_or(0.0, |i| i.period_ms()),
                     render_period_ms: st.render.as_ref().map_or(0.0, |i| i.period_ms()),
                 },
+                experiments: self.engine.experiments().summary(),
+                measuring: self.engine.remote_measure_active(),
             };
             if let Some(body) = remote::encode(&RemoteMsg::State { state }) {
                 self.engine.send_control(body);
@@ -491,7 +505,14 @@ impl Control {
                 });
             }
             UiCommand::Quit => {}
-            UiCommand::SetAllowRemote(on) => self.local.allow_remote = on,
+            UiCommand::SetAllowRemote(on) => {
+                self.local.allow_remote = on;
+                if !on && self.engine.remote_measure_active() {
+                    // Permission withdrawn: close the gate right away.
+                    self.engine.end_remote_measure();
+                    crate::logfile::line("Rondetijdmeting gestopt: wijzigen op afstand uitgezet");
+                }
+            }
             UiCommand::SetExperiments(e) => {
                 crate::logfile::line(format!("Experimenten: {}", e.summary()));
                 self.engine.set_experiments(e);
