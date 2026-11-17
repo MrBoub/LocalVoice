@@ -963,7 +963,12 @@ impl NetThread {
         let mut plain = Vec::with_capacity(CONTROL_MAGIC.len() + body.len());
         plain.extend_from_slice(&CONTROL_MAGIC);
         plain.extend_from_slice(body);
-        if plain.len() > MAX_CONTROL_LEN || plain.len() == AUDIO_PLAIN_LEN {
+        if plain.len() == AUDIO_PLAIN_LEN {
+            // Never the same length as an audio plaintext (that is how the
+            // receiver tells them apart); TOML ignores trailing whitespace.
+            plain.push(b' ');
+        }
+        if plain.len() > MAX_CONTROL_LEN {
             crate::logfile::line(format!(
                 "control-bericht te groot ({} bytes), niet verstuurd",
                 plain.len()
