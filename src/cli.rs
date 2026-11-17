@@ -42,15 +42,20 @@ pub fn main_with(args: &[String]) {
 }
 
 /// Runs the deterministic latency model (see `latency_model.rs`) for the
-/// standard configurations; `LOCALVOICE_SCENARIO` filters by name.
+/// standard configurations; `LOCALVOICE_SCENARIO` filters by name and
+/// `LOCALVOICE_SEEDS` (default 1) repeats each with other random seeds.
 fn model() {
-    use crate::latency_model::{run, standard_models};
+    use crate::latency_model::{run_seeds, standard_models};
     let only = std::env::var("LOCALVOICE_SCENARIO").unwrap_or_default();
+    let seeds = std::env::var("LOCALVOICE_SEEDS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1);
     for c in standard_models()
         .into_iter()
         .filter(|c| c.name.contains(&only))
     {
-        println!("{}", run(&c).line(&c.name));
+        println!("{}", run_seeds(&c, seeds).line(&c.name));
     }
 }
 

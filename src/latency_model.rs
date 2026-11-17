@@ -310,6 +310,46 @@ pub fn run(c: &ModelCfg) -> ModelReport {
     }
 }
 
+/// Runs `c` with `seeds` different random seeds: latencies are the median
+/// over the runs, glitch counters the sum, target/headroom the maximum.
+pub fn run_seeds(c: &ModelCfg, seeds: u64) -> ModelReport {
+    let runs: Vec<ModelReport> = (0..seeds.max(1))
+        .map(|i| {
+            run(&ModelCfg {
+                seed: c.seed + i,
+                ..c.clone()
+            })
+        })
+        .collect();
+    let med = |f: fn(&ModelReport) -> f64| {
+        let mut v: Vec<f64> = runs.iter().map(f).collect();
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        v[v.len() / 2]
+    };
+    let sum = |f: fn(&ModelReport) -> u64| runs.iter().map(f).sum();
+    let max = |f: fn(&ModelReport) -> f64| runs.iter().map(f).fold(f64::MIN, f64::max);
+    ModelReport {
+        lat_p50: med(|r| r.lat_p50),
+        lat_p1: med(|r| r.lat_p1),
+        lat_p99: med(|r| r.lat_p99),
+        lat_mean: med(|r| r.lat_mean),
+        send_wait_ms: med(|r| r.send_wait_ms),
+        fill_ms: med(|r| r.fill_ms),
+        trough_min_ms: runs
+            .iter()
+            .map(|r| r.trough_min_ms)
+            .fold(f64::MAX, f64::min),
+        queue_ms: med(|r| r.queue_ms),
+        underruns: sum(|r| r.underruns),
+        device_underruns: sum(|r| r.device_underruns),
+        stalled: sum(|r| r.stalled),
+        skipped: sum(|r| r.skipped),
+        concealed: sum(|r| r.concealed),
+        target_ms: max(|r| r.target_ms),
+        headroom_ms: max(|r| r.headroom_ms),
+    }
+}
+
 /// The user's two PCs (field test), both directions, plus stress variants:
 /// wireless-mic bursts and a busier scheduler.
 pub fn standard_models() -> Vec<ModelCfg> {
