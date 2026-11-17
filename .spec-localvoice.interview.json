@@ -1,0 +1,152 @@
+{
+  "specName": "localvoice",
+  "timestamp": "2026-11-17",
+  "status": "complete",
+  "qaLog": [
+    {
+      "area": "Problem",
+      "question": "Waarom zelf bouwen i.p.v. SonoBus/VBAN/Mumble?",
+      "answer": "Zelf bouwen: leren + doodsimpel programma zonder zeeën aan knoppen"
+    },
+    {
+      "area": "Users",
+      "question": "Welk OS?",
+      "answer": "Beide Windows"
+    },
+    {
+      "area": "Network",
+      "question": "Netwerkverbinding?",
+      "answer": "Beide bekabeld"
+    },
+    {
+      "area": "Audio Pipeline",
+      "question": "Shared vs exclusive mode?",
+      "answer": "Instelbaar"
+    },
+    {
+      "area": "Audio Pipeline",
+      "question": "Wanneer exclusive gebruiken? (pushback)",
+      "answer": "Sessies zonder Discord"
+    },
+    {
+      "area": "Tech Stack",
+      "question": "Taal?",
+      "answer": "Maakt niet uit; Claude kiest (Rust akkoord)"
+    },
+    {
+      "area": "Discovery",
+      "question": "Hoe vinden pc's elkaar?",
+      "answer": "Auto-discovery"
+    },
+    {
+      "area": "Security",
+      "question": "Met wie automatisch verbinden?",
+      "answer": "Eenmalig koppelen + versleuteling"
+    },
+    {
+      "area": "UX",
+      "question": "Bediening tijdens gamen?",
+      "answer": "Tray + mute-hotkey"
+    },
+    {
+      "area": "Audio Pipeline",
+      "question": "Overspraak?",
+      "answer": "Noise gate; gevoeligheid mics onbekend"
+    },
+    {
+      "area": "Deployment",
+      "question": "Installatie?",
+      "answer": ".exe + autostart-optie"
+    },
+    {
+      "area": "Red Team",
+      "question": "Partner-echo?",
+      "answer": "Slimme demping"
+    },
+    {
+      "area": "Red Team",
+      "question": "Firewall 'Openbaar'?",
+      "answer": "Melding + fix-knop"
+    },
+    {
+      "area": "Red Team",
+      "question": "Mute-feedback in fullscreen?",
+      "answer": "Korte toon"
+    }
+  ],
+  "coverageMap": {
+    "Problem": "done",
+    "Users": "done",
+    "Network": "done",
+    "Tech Stack": "done",
+    "Discovery": "done",
+    "Security": "done",
+    "UX": "done",
+    "Audio Pipeline": "done",
+    "Deployment": "done",
+    "Risks": "done"
+  },
+  "capturedAtCommit": null,
+  "baseline": {
+    "derivedFrom": "greenfield",
+    "capturedAtCommit": null,
+    "claims": []
+  },
+  "driftLedger": [],
+  "previewUrl": null,
+  "sourceIssue": null,
+  "feedbackRounds": [],
+  "redTeamStatus": "completed",
+  "redTeamFindings": [
+    {
+      "title": "Klokdrift geluidskaarten",
+      "severity": "critical",
+      "resolution": "D14"
+    },
+    {
+      "title": "Partner-echo via gate",
+      "severity": "major",
+      "resolution": "D15"
+    },
+    {
+      "title": "Crypto-constructie",
+      "severity": "major",
+      "resolution": "D16"
+    },
+    {
+      "title": "Firewall Openbaar-profiel",
+      "severity": "major",
+      "resolution": "D17"
+    },
+    {
+      "title": "Device-wissel/slaapstand",
+      "severity": "major",
+      "resolution": "D18"
+    },
+    {
+      "title": "Shared-mode formaat/periodes",
+      "severity": "major",
+      "resolution": "D19"
+    },
+    {
+      "title": "CPU-load game vs audio-thread",
+      "severity": "major",
+      "resolution": "D20"
+    },
+    {
+      "title": "Hotkey/fullscreen-feedback",
+      "severity": "minor",
+      "resolution": "D21"
+    },
+    {
+      "title": "Rust GUI/AV-flags",
+      "severity": "minor",
+      "resolution": "D23"
+    },
+    {
+      "title": "Eenmalige kalibratie",
+      "severity": "minor",
+      "resolution": "D22"
+    }
+  ]
+}
