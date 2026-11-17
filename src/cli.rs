@@ -11,6 +11,7 @@ De diagnosemodi hieronder het liefst met LocalVoiceCli.exe (gewone console-app):
   LocalVoice --loopback     Microfoon -> eigen headset (latency-test)
   LocalVoice --selftest     Zelftest: twee volledige engines met gesimuleerde
              [--long]       geluidskaarten en netwerk (geen headset nodig)
+  LocalVoice --model        Latency-model (gesimuleerde tijd, deterministisch)
   LocalVoice --version";
 
 pub fn main() {
@@ -30,12 +31,26 @@ pub fn main_with(args: &[String]) {
         "" | "--tray" => platform::tray(),
         "--version" | "-V" => println!("LocalVoice {}", env!("CARGO_PKG_VERSION")),
         "--selftest" => selftest(has("--long")),
+        "--model" => model(),
         "--loopback" => platform::loopback(),
         "--console" => platform::console(has("--pair")),
         _ => {
             println!("LocalVoice {}\n\n{USAGE}", env!("CARGO_PKG_VERSION"));
             std::process::exit(2);
         }
+    }
+}
+
+/// Runs the deterministic latency model (see `latency_model.rs`) for the
+/// standard configurations; `LOCALVOICE_SCENARIO` filters by name.
+fn model() {
+    use crate::latency_model::{run, standard_models};
+    let only = std::env::var("LOCALVOICE_SCENARIO").unwrap_or_default();
+    for c in standard_models()
+        .into_iter()
+        .filter(|c| c.name.contains(&only))
+    {
+        println!("{}", run(&c).line(&c.name));
     }
 }
 

@@ -58,6 +58,14 @@ const HISTORY: usize = 4;
 const FADE_IN_STEP: f32 = 1.0 / 48.0; // 1 ms
 const FADE_OUT_STEP: f32 = 1.0 / FRAME_SAMPLES as f32; // over one 5 ms frame
 
+/// How many samples the render callback writes at a device event: enough to
+/// keep one period plus [`SAFETY`] queued in the device (shared mode), but
+/// never more than the device has room for. In exclusive mode the device
+/// always asks for exactly one period (`padding` 0, `room` = period).
+pub fn render_request(period: usize, padding: usize, room: usize) -> usize {
+    (period + SAFETY).saturating_sub(padding).min(room)
+}
+
 #[derive(Debug, Default, Clone, Copy)]
 pub struct PlayoutStats {
     pub underruns: u64,

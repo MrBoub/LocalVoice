@@ -36,7 +36,7 @@ use crate::crypto::{
 };
 use crate::gate::{self, Gate, RemoteLevel};
 use crate::link::{Action, Link, LinkConfig, LinkStatus};
-use crate::playout::{Playout, SAFETY};
+use crate::playout::{render_request, Playout};
 use crate::protocol::{
     decode_audio_plain, encode_audio_plain, Beacon, Fingerprint, Frame, Header, PacketType,
     AUDIO_PLAIN_LEN, BEACON_PACKET_LEN, CONTROL_KEEPALIVE, CONTROL_PLAIN_LEN, FRAME_SAMPLES,
@@ -561,9 +561,7 @@ fn start_audio(
             playout.push(p.seq, p.remote_period as usize, &p.frame);
         }
         playout.set_render_period(render_period);
-        let want = (render_period + SAFETY)
-            .saturating_sub(padding as usize)
-            .min(out.len());
+        let want = render_request(render_period, padding as usize, out.len());
         if want == 0 {
             return 0;
         }
