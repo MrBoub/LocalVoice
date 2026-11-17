@@ -43,7 +43,9 @@ pub fn main_with(args: &[String]) {
 
 /// Runs the deterministic latency model (see `latency_model.rs`) for the
 /// standard configurations; `LOCALVOICE_SCENARIO` filters by name and
-/// `LOCALVOICE_SEEDS` (default 1) repeats each with other random seeds.
+/// `LOCALVOICE_SEEDS` (default 1) repeats each with other random seeds and
+/// `LOCALVOICE_EXPERIMENTS` (comma-separated keys or `all`) switches
+/// experiments on in the receiver's playout.
 fn model() {
     use crate::latency_model::{run_seeds, standard_models};
     let only = std::env::var("LOCALVOICE_SCENARIO").unwrap_or_default();
@@ -51,10 +53,16 @@ fn model() {
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(1);
-    for c in standard_models()
-        .into_iter()
-        .filter(|c| c.name.contains(&only))
-    {
+    let experiments = crate::experiments::Experiments::default().with_env_overrides();
+    println!("Experimenten: {}", experiments.summary());
+    // LOCALVOICE_SWEEP=laat: the late-write sweep instead of the standard set.
+    let set = if std::env::var("LOCALVOICE_SWEEP").is_ok_and(|v| v == "laat") {
+        crate::latency_model::late_write_sweep()
+    } else {
+        standard_models()
+    };
+    for mut c in set.into_iter().filter(|c| c.name.contains(&only)) {
+        c.experiments = experiments;
         println!("{}", run_seeds(&c, seeds).line(&c.name));
     }
 }

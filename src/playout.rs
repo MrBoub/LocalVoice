@@ -68,6 +68,70 @@ const HISTORY: usize = 4;
 /// can be much longer than the shortfall that caused it.
 const MAX_BUMP: usize = SAMPLE_RATE as usize / 200;
 
+/// Experiment `stat_headroom`: windows of headroom need kept (5 min).
+const NEED_WINDOWS: usize = 600;
+/// Experiment `stat_headroom`: the largest need is held this long (30 s),
+/// after that only the second-largest of the last 5 minutes counts.
+const NEED_HOLD: usize = 60;
+/// Experiment `stat_headroom`: decrease per window when the need has gone
+/// (0.1 ms per 0.5 s = 1 ms per 5 s).
+const STAT_DECAY: f64 = SAMPLE_RATE as f64 / 10_000.0;
+
+/// Headroom from the recent *distribution* of dips (experiment
+/// `stat_headroom`, after the "second-largest dip" idea in
+/// docs/latency-research.md F, and in the spirit of the quantile-based
+/// targets of WebRTC NetEq and Jamulus' auto jitter buffer).
+///
+/// Each controller window records its *need*: the headroom that would have
+/// kept that window's trough at [`JITTER_RESERVE`] (`headroom + reserve -
+/// trough`, plus the silence played if it underran). The headroom is the
+/// largest need of the last 30 s or the second-largest of the last 5 min,
+/// whichever is larger: one isolated dip costs latency for 30 s instead
+/// of an hour, while dips that recur keep their reserve. It rises at once
+/// and decays 1 ms per 5 s.
+pub(crate) struct NeedTracker {
+    needs: [u16; NEED_WINDOWS],
+    idx: usize,
+    /// Largest need seen in the current window.
+    cur: usize,
+}
+
+impl NeedTracker {
+    fn new() -> Self {
+        NeedTracker {
+            needs: [0; NEED_WINDOWS],
+            idx: 0,
+            cur: 0,
+        }
+    }
+
+    /// Records a need (samples of headroom) in the current window.
+    fn record(&mut self, need: usize) {
+        self.cur = self.cur.max(need);
+    }
+
+    /// Closes the window; returns the headroom the statistics ask for.
+    fn close_window(&mut self) -> usize {
+        self.needs[self.idx] = self.cur.min(u16::MAX as usize) as u16;
+        self.cur = 0;
+        self.idx = (self.idx + 1) % NEED_WINDOWS;
+        let (mut first, mut second) = (0u16, 0u16);
+        for &n in &self.needs {
+            if n > first {
+                second = first;
+                first = n;
+            } else if n > second {
+                second = n;
+            }
+        }
+        let recent = (1..=NEED_HOLD)
+            .map(|k| self.needs[(self.idx + NEED_WINDOWS - k) % NEED_WINDOWS])
+            .max()
+            .unwrap_or(0);
+        second.max(recent) as usize
+    }
+}
+
 /// Gain ramp steps per sample.
 const FADE_IN_STEP: f32 = 1.0 / 48.0; // 1 ms
 const FADE_OUT_STEP: f32 = 1.0 / FRAME_SAMPLES as f32; // over one frame
@@ -224,6 +288,8 @@ pub struct Playout {
     excess: [usize; HISTORY],
     trough_idx: usize,
     windows: u32,
+    /// Experiment `stat_headroom`.
+    need: NeedTracker,
     pub stats: PlayoutStats,
 }
 
@@ -231,6 +297,13 @@ impl Default for Playout {
     fn default() -> Self {
         Self::new()
     }
+}
+
+fn gcd(mut a: usize, mut b: usize) -> usize {
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    a
 }
 
 #[inline]
@@ -280,6 +353,7 @@ impl Playout {
             excess: [SAFETY; HISTORY],
             trough_idx: 0,
             windows: 0,
+            need: NeedTracker::new(),
             stats: PlayoutStats::default(),
         }
     }
@@ -309,10 +383,23 @@ impl Playout {
     /// dry. The queue margin is measured: an exclusive-mode device always
     /// asks for exactly one period and needs none.
     pub fn target(&self) -> usize {
-        JITTER_RESERVE
-            + self.queue_margin()
-            + self.remote_period.min(self.render_period)
-            + self.headroom as usize
+        JITTER_RESERVE + self.queue_margin() + self.crossing_reserve() + self.headroom as usize
+    }
+
+    /// The part of the target that covers a render event and a sender burst
+    /// swapping order: the smaller of the two periods. Experiment
+    /// `lattice_reserve`: only gcd(remote, render) samples. With unequal
+    /// periods, the burst/render phases visited within one cycle of
+    /// lcm(periods) form a lattice with spacing gcd(periods); the 2 s
+    /// trough history sees the worst lattice point, and clock drift can
+    /// only move the true worst phase up to one lattice step away from it.
+    /// Equal periods (or one a multiple of the other): gcd = min, unchanged.
+    fn crossing_reserve(&self) -> usize {
+        if self.experiments.lattice_reserve {
+            gcd(self.remote_period, self.render_period)
+        } else {
+            self.remote_period.min(self.render_period)
+        }
     }
 
     /// Largest recent render request above one render period (≤ `SAFETY`).
@@ -429,7 +516,15 @@ impl Playout {
                     if self.windows >= SETTLE_WINDOWS {
                         // One glitch raises the reserve by at most MAX_BUMP.
                         let bump = self.empty_run.min(MAX_BUMP) as f64;
-                        self.headroom = (self.headroom + bump).min(MAX_HEADROOM);
+                        if self.experiments.stat_headroom {
+                            // The trough was `bump` below empty: enough
+                            // headroom to have stayed at the reserve.
+                            let need = self.headroom + (JITTER_RESERVE as f64) + bump;
+                            self.need.record(need as usize);
+                            self.headroom = self.headroom.max(need).min(MAX_HEADROOM);
+                        } else {
+                            self.headroom = (self.headroom + bump).min(MAX_HEADROOM);
+                        }
                     }
                     self.in_underrun = false;
                     self.empty_run = 0;
@@ -463,6 +558,40 @@ impl Playout {
         }
     }
 
+    /// Experiment `stat_headroom`: see [`NeedTracker`].
+    fn update_stat_headroom(&mut self, trough: usize) {
+        if !self.primed || self.windows < SETTLE_WINDOWS {
+            return;
+        }
+        let need = self.headroom + JITTER_RESERVE as f64 - trough as f64;
+        if need > 0.0 {
+            self.need.record(need as usize);
+        }
+        let want = (self.need.close_window() as f64).min(MAX_HEADROOM);
+        self.headroom = if want >= self.headroom {
+            want
+        } else {
+            (self.headroom - STAT_DECAY).max(want)
+        };
+    }
+
+    /// Experiment `robust_trough`: the trough the PI controller steers on.
+    /// A dip in a single window that the headroom already covers (a radio
+    /// gap followed by its burst) is ignored: the controller steers on the
+    /// second-lowest trough of the history, unless the lowest is more than
+    /// `headroom` below it. Without headroom this is the plain minimum.
+    /// (Like NetEq, which compares a *filtered* buffer level with its
+    /// target so that one late burst does not trigger time-stretching.)
+    fn robust_low(&self, low: usize) -> usize {
+        let mut sorted = self.troughs;
+        sorted.sort_unstable();
+        let second = sorted[1];
+        if second == usize::MAX {
+            return low;
+        }
+        second.min(low + self.headroom as usize)
+    }
+
     fn observe(&mut self, rendered: usize) {
         self.window_min = self.window_min.min(self.fill());
         self.window_rendered += rendered;
@@ -492,7 +621,11 @@ impl Playout {
         self.trough_idx = (self.trough_idx + 1) % HISTORY;
         let low = self.troughs.iter().copied().min().unwrap_or(trough);
 
-        self.headroom = (self.headroom - HEADROOM_DECAY).max(0.0);
+        if self.experiments.stat_headroom {
+            self.update_stat_headroom(trough);
+        } else {
+            self.headroom = (self.headroom - HEADROOM_DECAY).max(0.0);
+        }
         let target = self.target();
         self.stats.target = target;
         self.stats.headroom = self.headroom as usize;
@@ -505,7 +638,8 @@ impl Playout {
             // A near-empty dip means the reserve was too small (wireless
             // headsets deliver mic audio in irregular bursts): add 1 ms, so we
             // don't oscillate between refilling and trimming.
-            if self.windows >= SETTLE_WINDOWS {
+            // (Experiment `stat_headroom`: already counted as a need.)
+            if self.windows >= SETTLE_WINDOWS && !self.experiments.stat_headroom {
                 self.headroom = (self.headroom + (SAMPLE_RATE / 1000) as f64).min(MAX_HEADROOM);
             }
         }
@@ -516,7 +650,12 @@ impl Playout {
             self.stats.ppm = self.integral;
             return;
         }
-        let err = low as f64 - target as f64;
+        let steer = if self.experiments.robust_trough {
+            self.robust_low(low)
+        } else {
+            low
+        };
+        let err = steer as f64 - target as f64;
         self.integral = (self.integral + KI * err).clamp(-MAX_PPM, MAX_PPM);
         self.stats.ppm = (KP * err + self.integral).clamp(-MAX_PPM, MAX_PPM);
     }
@@ -632,9 +771,34 @@ mod tests {
         exclusive: bool,
         seconds: f64,
     ) -> SimResult {
+        simulate_exp(
+            drift_ppm,
+            burst,
+            jitter_ms,
+            loss,
+            render_period,
+            exclusive,
+            seconds,
+            Default::default(),
+        )
+    }
+
+    /// [`simulate_dev`] with experiment toggles (night run, N4).
+    #[allow(clippy::too_many_arguments)]
+    fn simulate_exp(
+        drift_ppm: f64,
+        burst: usize,
+        jitter_ms: f64,
+        loss: f64,
+        render_period: usize,
+        exclusive: bool,
+        seconds: f64,
+        experiments: crate::experiments::Experiments,
+    ) -> SimResult {
         let rate = SAMPLE_RATE as f64;
         let mut rng = Lcg(12345);
         let mut p = Playout::new();
+        p.set_experiments(experiments);
         p.set_render_period(render_period);
         let mut out = vec![0i16; render_period * 2];
 
@@ -860,5 +1024,201 @@ mod tests {
     fn bursty_sender_smooth_receiver() {
         let r = simulate(50.0, 480, 0.5, 0.0, 128, 600.0);
         check("+50 ppm, 10 ms -> 2.67 ms", &r, 50.0);
+    }
+
+    // --- N4 software experiments ---
+
+    fn exp(f: impl Fn(&mut crate::experiments::Experiments)) -> crate::experiments::Experiments {
+        let mut e = crate::experiments::Experiments::default();
+        f(&mut e);
+        e
+    }
+
+    #[test]
+    fn gcd_works() {
+        assert_eq!(gcd(144, 480), 48);
+        assert_eq!(gcd(480, 144), 48);
+        assert_eq!(gcd(144, 144), 144);
+        assert_eq!(gcd(240, 128), 16);
+        assert_eq!(gcd(447, 480), 3);
+    }
+
+    #[test]
+    fn lattice_reserve_only_changes_unequal_periods() {
+        let on = exp(|e| e.lattice_reserve = true);
+        for (remote, render, want) in [
+            (144, 480, 48),
+            (144, 144, 144),
+            (96, 480, 96),
+            (480, 128, 32),
+        ] {
+            let mut p = Playout::new();
+            p.set_experiments(on);
+            p.set_render_period(render);
+            p.push(0, remote, &[0; FRAME_SAMPLES]);
+            let mut off = Playout::new();
+            off.set_render_period(render);
+            off.push(0, remote, &[0; FRAME_SAMPLES]);
+            assert_eq!(p.crossing_reserve(), want, "{remote} -> {render}");
+            assert_eq!(off.crossing_reserve(), remote.min(render));
+        }
+    }
+
+    #[test]
+    fn three_hours_lattice_reserve_unequal_periods() {
+        let on = exp(|e| e.lattice_reserve = true);
+        // The user's PC1 -> PC2 (3 ms mic -> 10 ms shared), both drift signs.
+        let r = simulate_exp(-40.0, 144, 1.0, 0.0, 480, false, THREE_HOURS, on);
+        check("lattice: -40 ppm, 3 ms -> 10 ms shared", &r, -40.0);
+        let r = simulate_exp(40.0, 144, 1.0, 0.0, 480, false, THREE_HOURS, on);
+        check("lattice: +40 ppm, 3 ms -> 10 ms shared", &r, 40.0);
+        // Small lattice steps (gcd 16 and 32 samples), slow and fast drift.
+        let r = simulate_exp(-200.0, 240, 1.0, 0.0, 128, false, THREE_HOURS, on);
+        check("lattice: -200 ppm, 5 ms -> 2.67 ms", &r, -200.0);
+        let r = simulate_exp(15.0, 480, 0.5, 0.0, 128, false, THREE_HOURS, on);
+        check("lattice: +15 ppm, 10 ms -> 2.67 ms", &r, 15.0);
+        // 10 ms mic -> 3 ms exclusive headset.
+        let r = simulate_exp(-30.0, 480, 1.0, 0.0, 144, true, THREE_HOURS, on);
+        check("lattice: -30 ppm, 10 ms -> 3 ms exclusive", &r, -30.0);
+        // Equal periods: identical to the default behaviour.
+        let r = simulate_exp(20.0, 480, 0.5, 0.0, 480, false, THREE_HOURS, on);
+        check("lattice: +20 ppm, 10 ms -> 10 ms", &r, 20.0);
+    }
+
+    #[test]
+    fn need_tracker_holds_largest_then_second_largest() {
+        let mut t = NeedTracker::new();
+        t.record(100);
+        assert_eq!(t.close_window(), 100);
+        t.record(500);
+        assert_eq!(t.close_window(), 500);
+        // The largest is held for NEED_HOLD windows ...
+        for _ in 1..NEED_HOLD {
+            assert_eq!(t.close_window(), 500);
+        }
+        // ... then only the second-largest of the last 5 minutes counts.
+        assert_eq!(t.close_window(), 100);
+        for _ in 0..NEED_WINDOWS - NEED_HOLD - 2 {
+            assert_eq!(t.close_window(), 100);
+        }
+        // 5 minutes after the small one, nothing is left.
+        assert_eq!(t.close_window(), 0);
+        // Two large dips within 5 minutes keep their reserve.
+        t.record(400);
+        t.close_window();
+        for _ in 0..200 {
+            t.close_window();
+        }
+        t.record(450);
+        t.close_window();
+        for _ in 0..NEED_HOLD + 10 {
+            t.close_window();
+        }
+        assert_eq!(t.close_window(), 400);
+    }
+
+    #[test]
+    fn robust_trough_ignores_single_dips_within_headroom() {
+        let mut p = Playout::new();
+        p.set_experiments(exp(|e| e.robust_trough = true));
+        p.troughs = [500, 200, 520, 510];
+        // No headroom: the plain minimum.
+        assert_eq!(p.robust_low(200), 200);
+        // Headroom covers the dip: steer on the second-lowest.
+        p.headroom = 400.0;
+        assert_eq!(p.robust_low(200), 500);
+        // Dip deeper than the headroom: only the part beyond it counts.
+        p.headroom = 100.0;
+        assert_eq!(p.robust_low(200), 300);
+        // Two dips: the second-lowest is itself a dip.
+        p.headroom = 400.0;
+        p.troughs = [500, 200, 250, 510];
+        assert_eq!(p.robust_low(200), 250);
+    }
+
+    #[test]
+    fn stat_headroom_forgets_an_isolated_dip() {
+        let on = exp(|e| e.stat_headroom = true);
+        // Steady 3 ms -> 3 ms exclusive; one 8 ms delivery gap at 60 s.
+        for (e, name) in [(Default::default(), "default"), (on, "stat_headroom")] {
+            let mut p = Playout::new();
+            p.set_experiments(e);
+            p.set_render_period(144);
+            let f = [100i16; FRAME_SAMPLES];
+            let mut out = [0i16; 144];
+            let (mut seq, mut held) = (0u64, 0usize);
+            let mut headroom_after = 0;
+            for n in 0..(240 * 1000 / 3) {
+                let gap = (20_000..20_000 + 8 / 3 + 1).contains(&n);
+                held += 3;
+                if !gap {
+                    for _ in 0..held {
+                        p.push(seq, 144, &f);
+                        seq += 1;
+                    }
+                    held = 0;
+                }
+                p.render(&mut out);
+                if n == 21_000 {
+                    headroom_after = p.stats.headroom;
+                }
+            }
+            println!(
+                "{name}: headroom after the dip {:.1} ms, 3 min later {:.1} ms, underruns {}",
+                headroom_after as f64 / 48.0,
+                p.stats.headroom as f64 / 48.0,
+                p.stats.underruns
+            );
+            if e.stat_headroom {
+                assert!(headroom_after > 0, "the dip must raise the headroom");
+                assert_eq!(p.stats.headroom, 0, "and it must be forgotten");
+            }
+        }
+    }
+
+    #[test]
+    fn three_hours_with_all_n4_experiments() {
+        let all = exp(|e| {
+            e.apply_list("lattice_reserve,stat_headroom,robust_trough");
+        });
+        let r = simulate_exp(200.0, 480, 1.0, 0.0, 480, false, THREE_HOURS, all);
+        check("all N4: +200 ppm, 10 ms", &r, 200.0);
+        let r = simulate_exp(-200.0, 240, 1.0, 0.0, 128, false, THREE_HOURS, all);
+        check("all N4: -200 ppm, 5 ms -> 2.67 ms", &r, -200.0);
+        let r = simulate_exp(20.0, 480, 0.5, 0.0, 480, false, THREE_HOURS, all);
+        check("all N4: +20 ppm, 10 ms -> 10 ms", &r, 20.0);
+        let r = simulate_exp(30.0, 240, 1.0, 0.0, 240, true, THREE_HOURS, all);
+        check("all N4: +30 ppm, 5 ms -> 5 ms exclusive", &r, 30.0);
+        let r = simulate_exp(40.0, 144, 1.0, 0.0, 144, true, THREE_HOURS, all);
+        check("all N4: +40 ppm, 3 ms -> 3 ms exclusive", &r, 40.0);
+        let r = simulate_exp(-40.0, 144, 1.0, 0.0, 480, false, THREE_HOURS, all);
+        check("all N4: -40 ppm, 3 ms -> 10 ms shared", &r, -40.0);
+        // Each experiment on its own, on the user's exclusive direction.
+        for key in ["stat_headroom", "robust_trough"] {
+            let one = exp(|e| {
+                e.apply_list(key);
+            });
+            let r = simulate_exp(-40.0, 144, 1.0, 0.0, 144, true, THREE_HOURS, one);
+            check(
+                &format!("{key}: -40 ppm, 3 ms -> 3 ms exclusive"),
+                &r,
+                -40.0,
+            );
+        }
+    }
+
+    #[test]
+    fn packet_loss_with_all_n4_experiments() {
+        let all = exp(|e| {
+            e.apply_list("all");
+        });
+        let r = simulate_exp(100.0, 480, 1.0, 0.001, 480, false, 1800.0, all);
+        let lost = 1800.0 * (SAMPLE_RATE as f64 / FRAME_SAMPLES as f64) * 0.001;
+        println!(
+            "all N4, loss 0.1%: underruns {} concealed {} trough max {:.2} ms",
+            r.underruns_after_warmup, r.concealed, r.max_trough_ms_after_warmup
+        );
+        assert!(((r.underruns_after_warmup + r.concealed) as f64) < 1.4 * lost);
+        assert!(r.max_trough_ms_after_warmup < 27.0);
     }
 }
