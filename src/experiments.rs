@@ -27,6 +27,10 @@ pub struct Experiments {
     /// the last 30 s, second-largest of the last 5 min) instead of
     /// bump-on-underrun with a 1 ms / 5 min decay.
     pub stat_headroom: bool,
+    /// Playout: the drift controller ignores a dip in a single 0.5 s
+    /// window as long as the headroom covers it (steers on the
+    /// second-lowest trough of the last 2 s).
+    pub robust_trough: bool,
 }
 
 /// UI description of one experiment.
@@ -63,6 +67,16 @@ pub const LIST: &[ExperimentInfo] = &[
             zelden maar regelmatig komen (elke paar minuten).",
         get: |e| e.stat_headroom,
         set: |e, v| e.stat_headroom = v,
+    },
+    ExperimentInfo {
+        key: "robust_trough",
+        label: "Losse dips negeren in de regelaar",
+        description: "Jitterbuffer: een losse dip (bijv. een gat in de draadloze mic) die binnen de headroom \
+            valt, laat de klokregelaar de buffer niet meer extra vullen; die reserve is er al. \
+            Model: ~2 ms minder vertraging met radio-gaten, geen effect zonder headroom. \
+            Risico: iets vaker een tikje kort na een groot gat.",
+        get: |e| e.robust_trough,
+        set: |e, v| e.robust_trough = v,
     },
 ];
 

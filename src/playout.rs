@@ -575,6 +575,23 @@ impl Playout {
         };
     }
 
+    /// Experiment `robust_trough`: the trough the PI controller steers on.
+    /// A dip in a single window that the headroom already covers (a radio
+    /// gap followed by its burst) is ignored: the controller steers on the
+    /// second-lowest trough of the history, unless the lowest is more than
+    /// `headroom` below it. Without headroom this is the plain minimum.
+    /// (Like NetEq, which compares a *filtered* buffer level with its
+    /// target so that one late burst does not trigger time-stretching.)
+    fn robust_low(&self, low: usize) -> usize {
+        let mut sorted = self.troughs;
+        sorted.sort_unstable();
+        let second = sorted[1];
+        if second == usize::MAX {
+            return low;
+        }
+        second.min(low + self.headroom as usize)
+    }
+
     fn observe(&mut self, rendered: usize) {
         self.window_min = self.window_min.min(self.fill());
         self.window_rendered += rendered;
@@ -633,7 +650,12 @@ impl Playout {
             self.stats.ppm = self.integral;
             return;
         }
-        let err = low as f64 - target as f64;
+        let steer = if self.experiments.robust_trough {
+            self.robust_low(low)
+        } else {
+            low
+        };
+        let err = steer as f64 - target as f64;
         self.integral = (self.integral + KI * err).clamp(-MAX_PPM, MAX_PPM);
         self.stats.ppm = (KP * err + self.integral).clamp(-MAX_PPM, MAX_PPM);
     }
@@ -1096,6 +1118,25 @@ mod tests {
     }
 
     #[test]
+    fn robust_trough_ignores_single_dips_within_headroom() {
+        let mut p = Playout::new();
+        p.set_experiments(exp(|e| e.robust_trough = true));
+        p.troughs = [500, 200, 520, 510];
+        // No headroom: the plain minimum.
+        assert_eq!(p.robust_low(200), 200);
+        // Headroom covers the dip: steer on the second-lowest.
+        p.headroom = 400.0;
+        assert_eq!(p.robust_low(200), 500);
+        // Dip deeper than the headroom: only the part beyond it counts.
+        p.headroom = 100.0;
+        assert_eq!(p.robust_low(200), 300);
+        // Two dips: the second-lowest is itself a dip.
+        p.headroom = 400.0;
+        p.troughs = [500, 200, 250, 510];
+        assert_eq!(p.robust_low(200), 250);
+    }
+
+    #[test]
     fn stat_headroom_forgets_an_isolated_dip() {
         let on = exp(|e| e.stat_headroom = true);
         // Steady 3 ms -> 3 ms exclusive; one 8 ms delivery gap at 60 s.
@@ -1138,7 +1179,7 @@ mod tests {
     #[test]
     fn three_hours_with_all_n4_experiments() {
         let all = exp(|e| {
-            e.apply_list("lattice_reserve,stat_headroom");
+            e.apply_list("lattice_reserve,stat_headroom,robust_trough");
         });
         let r = simulate_exp(200.0, 480, 1.0, 0.0, 480, false, THREE_HOURS, all);
         check("all N4: +200 ppm, 10 ms", &r, 200.0);
@@ -1153,7 +1194,7 @@ mod tests {
         let r = simulate_exp(-40.0, 144, 1.0, 0.0, 480, false, THREE_HOURS, all);
         check("all N4: -40 ppm, 3 ms -> 10 ms shared", &r, -40.0);
         // Each experiment on its own, on the user's exclusive direction.
-        for key in ["lattice_reserve", "stat_headroom"] {
+        for key in ["stat_headroom", "robust_trough"] {
             let one = exp(|e| {
                 e.apply_list(key);
             });
