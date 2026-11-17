@@ -33,7 +33,7 @@ use crate::protocol::Fingerprint;
 use crate::remote::{self, RemoteDevices, RemoteMsg, RemoteState, RemoteStats};
 use crate::ui_model::{
     engine_link, AudioDevice, EngineEvent, EngineSide, EngineStats, EngineStatus, PairingPrompt,
-    PairingState, RemoteView, UiCommand, UiSnapshot,
+    PairingState, RemoteView, RoundTripView, UiCommand, UiSnapshot,
 };
 
 /// Wait this long after the last power/IP event before reconnecting.
@@ -167,6 +167,11 @@ struct Control {
     remote: Option<RemoteView>,
     last_state_sent: Instant,
     devices_sent_at: Option<Instant>,
+    /// "Rondetijd meten" started here, while it runs.
+    initiator: Option<measure::Initiator>,
+    measure_id: u32,
+    /// Last state shown, to log "Meting bezig" on/off once.
+    measuring_here: bool,
 }
 
 /// The settings the other PC can see and change (M9).
@@ -195,6 +200,9 @@ impl Control {
             remote: None,
             last_state_sent: Instant::now(),
             devices_sent_at: None,
+            initiator: None,
+            measure_id: 0,
+            measuring_here: false,
             engine,
             watched: Watched::default(),
             last_link: None,
@@ -271,7 +279,11 @@ impl Control {
 
             self.publish();
             self.remote_tick();
+            self.measure_tick();
             thread::sleep(Duration::from_millis(100));
+        }
+        if let Some(mut init) = self.initiator.take() {
+            init.cancel(&self.engine);
         }
         self.engine.stop();
     }
@@ -338,7 +350,12 @@ impl Control {
                 continue;
             };
             // Round-trip measurement (both roles).
-            if measure::dispatch(&self.engine, self.local.allow_remote, None, &msg) {
+            if measure::dispatch(
+                &self.engine,
+                self.local.allow_remote,
+                self.initiator.as_mut(),
+                &msg,
+            ) {
                 continue;
             }
             match msg {
@@ -421,6 +438,64 @@ impl Control {
         }
         let view = self.remote.clone();
         self.side.update(|s| s.remote = view);
+    }
+
+    /// "Rondetijd meten" pressed in the window.
+    fn start_measurement(&mut self) {
+        if self.initiator.is_some() {
+            return;
+        }
+        let fail = |why: &str| RoundTripView::Failed(why.to_string());
+        let view = if self.engine.state().link != LinkStatus::Connected {
+            fail("niet verbonden")
+        } else if !self.remote.as_ref().is_some_and(|r| r.state.allow_remote) {
+            fail(measure::DECLINED)
+        } else {
+            self.measure_id = self.measure_id.wrapping_add(1);
+            self.initiator = Some(measure::Initiator::start(&self.engine, self.measure_id));
+            RoundTripView::Waiting
+        };
+        self.side.update(|s| s.round_trip = view);
+    }
+
+    /// Advances a running measurement and shows its progress / result.
+    fn measure_tick(&mut self) {
+        let Some(init) = self.initiator.as_mut() else {
+            return;
+        };
+        let view = match init.poll(&self.engine) {
+            measure::Progress::Waiting => RoundTripView::Waiting,
+            measure::Progress::Running(f) => RoundTripView::Running(f),
+            measure::Progress::Failed(why) => {
+                self.initiator = None;
+                RoundTripView::Failed(why)
+            }
+            measure::Progress::Finished(r) => {
+                self.initiator = None;
+                let theirs = self
+                    .remote
+                    .as_ref()
+                    .map(|v| v.state.experiments.clone())
+                    .filter(|e| !e.is_empty())
+                    .unwrap_or_else(|| "onbekend".into());
+                let mine = self.engine.experiments().summary();
+                let report = format!(
+                    "{}\nPer chirp: {}\nExperimenten deze pc: {mine}\nExperimenten andere pc: {theirs}",
+                    r.line(),
+                    r.details()
+                );
+                crate::logfile::line(format!(
+                    "{} | experimenten deze pc: {mine} | andere pc: {theirs}",
+                    r.line()
+                ));
+                RoundTripView::Done {
+                    line: r.line(),
+                    tip: r.tip().map(str::to_string),
+                    report,
+                }
+            }
+        };
+        self.side.update(|s| s.round_trip = view);
     }
 
     fn restart_audio(&mut self) {
@@ -519,6 +594,7 @@ impl Control {
                 self.backend.experiments = e;
                 self.restart_audio();
             }
+            UiCommand::MeasureRoundTrip => self.start_measurement(),
             UiCommand::Remote(change) => {
                 crate::logfile::line(format!("Wijziging naar andere pc: {change:?}"));
                 if let Some(body) = remote::encode(&RemoteMsg::Set { change }) {
@@ -603,6 +679,15 @@ impl Control {
         let st: EngineState = self.engine.state();
         let snap = self.engine.snapshot();
         self.log_changes(&st, &snap);
+        let measuring_here = self.engine.remote_measure_active();
+        if measuring_here != self.measuring_here {
+            self.measuring_here = measuring_here;
+            crate::logfile::line(if measuring_here {
+                "Meting bezig: gate open voor de rondetijdmeting van de andere pc"
+            } else {
+                "Meting voorbij: gate weer normaal"
+            });
+        }
 
         if st.paired_key != self.last_paired {
             self.last_paired = st.paired_key;
@@ -666,6 +751,7 @@ impl Control {
             s.stats = stats;
             s.pairing = pairing;
             s.firewall_suspected = st.firewall_hint;
+            s.measuring_here = measuring_here;
         });
     }
 }
