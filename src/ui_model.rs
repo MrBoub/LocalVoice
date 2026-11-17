@@ -315,6 +315,8 @@ pub enum UiCommand {
     SetAllowRemote(bool),
     /// Change a setting on the other PC.
     Remote(crate::remote::RemoteSet),
+    /// Experiment toggles changed (local only; reopens audio).
+    SetExperiments(crate::experiments::Experiments),
 }
 
 /// What the UI needs from the engine. Implemented by [`EngineLink`] (the
@@ -673,7 +675,7 @@ impl MockSim {
                 self.total_t = 0.0;
             }
             UiCommand::Quit => self.quit = true,
-            UiCommand::SetAllowRemote(_) | UiCommand::Remote(_) => {}
+            UiCommand::SetAllowRemote(_) | UiCommand::Remote(_) | UiCommand::SetExperiments(_) => {}
         }
     }
 

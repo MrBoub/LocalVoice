@@ -75,6 +75,7 @@ pub fn run() -> Result<(), String> {
         capture_device: cfg.capture_device.clone(),
         render_device: cfg.render_device.clone(),
         low_latency: cfg.low_latency_mode,
+        experiments: cfg.experiments,
         ..Default::default()
     };
     let paired = cfg.paired_peer.as_ref().and_then(|p| p.public_key());
@@ -90,7 +91,8 @@ pub fn run() -> Result<(), String> {
         if cfg.low_latency_mode { "aan" } else { "uit" },
         if paired.is_some() { "ja" } else { "nee" },
     ));
-    let engine = Engine::start(engine_cfg, identity, &backend)?;
+    crate::logfile::line(format!("Experimenten: {}", cfg.experiments.summary()));
+    let engine = Engine::start_with(engine_cfg, identity, &backend, cfg.experiments)?;
     log_devices(&engine.state());
 
     let (capture, render) = WasapiBackend::list_devices();
@@ -490,6 +492,12 @@ impl Control {
             }
             UiCommand::Quit => {}
             UiCommand::SetAllowRemote(on) => self.local.allow_remote = on,
+            UiCommand::SetExperiments(e) => {
+                crate::logfile::line(format!("Experimenten: {}", e.summary()));
+                self.engine.set_experiments(e);
+                self.backend.experiments = e;
+                self.restart_audio();
+            }
             UiCommand::Remote(change) => {
                 crate::logfile::line(format!("Wijziging naar andere pc: {change:?}"));
                 if let Some(body) = remote::encode(&RemoteMsg::Set { change }) {

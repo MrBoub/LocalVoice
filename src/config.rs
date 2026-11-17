@@ -75,6 +75,8 @@ pub struct Config {
     pub paired_peer: Option<PairedPeer>,
     /// "Andere pc mag mijn instellingen wijzigen" (remote settings, M9).
     pub allow_remote_control: bool,
+    /// Experiment toggles (`[experiments]`), all off by default.
+    pub experiments: crate::experiments::Experiments,
 }
 
 impl Default for Config {
@@ -89,6 +91,7 @@ impl Default for Config {
             start_with_windows: false,
             paired_peer: None,
             allow_remote_control: true,
+            experiments: Default::default(),
         }
     }
 }
@@ -570,6 +573,7 @@ mod tests {
                 display_name: "SPEL-PC \"2\"".into(),
             }),
             allow_remote_control: false,
+            experiments: Default::default(),
         }
     }
 

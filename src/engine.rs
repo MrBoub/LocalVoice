@@ -216,6 +216,8 @@ struct Shared {
     stats: Stats,
     /// Control messages received from the peer, for the app to poll.
     control_in: Mutex<std::collections::VecDeque<Vec<u8>>>,
+    /// Experiment toggles, applied when audio (re)starts.
+    experiments: Mutex<crate::experiments::Experiments>,
 }
 
 impl Shared {
@@ -301,6 +303,16 @@ impl Engine {
         identity: Identity,
         backend: &dyn AudioBackend,
     ) -> Result<Engine, String> {
+        Self::start_with(cfg, identity, backend, Default::default())
+    }
+
+    /// Like [`Engine::start`], with experiment toggles active from the start.
+    pub fn start_with(
+        cfg: EngineConfig,
+        identity: Identity,
+        backend: &dyn AudioBackend,
+        experiments: crate::experiments::Experiments,
+    ) -> Result<Engine, String> {
         let socket = UdpSocket::bind(cfg.bind)
             .map_err(|e| format!("kan UDP-poort {} niet openen: {e}", cfg.bind))?;
         let _ = socket.set_broadcast(true);
@@ -334,6 +346,7 @@ impl Engine {
             }),
             stats: Stats::default(),
             control_in: Mutex::new(std::collections::VecDeque::new()),
+            experiments: Mutex::new(experiments),
         });
 
         let (cmd_tx, cmd_rx) = mpsc::channel();
@@ -407,6 +420,16 @@ impl Engine {
     /// encrypted over the current session. Dropped if not connected.
     pub fn send_control(&self, body: Vec<u8>) {
         let _ = self.cmd.send(Cmd::SendControl(body));
+    }
+
+    /// Sets the experiment toggles; they take effect at the next
+    /// [`Engine::restart_audio`].
+    pub fn set_experiments(&self, e: crate::experiments::Experiments) {
+        *self.shared.experiments.lock().unwrap() = e;
+    }
+
+    pub fn experiments(&self) -> crate::experiments::Experiments {
+        *self.shared.experiments.lock().unwrap()
     }
 
     /// Next control message received from the peer, if any.
@@ -561,7 +584,9 @@ fn start_audio(
 
     // Render: ring -> playout -> volume -> device.
     let sh = shared.clone();
+    let experiments = *shared.experiments.lock().unwrap();
     let mut playout = Playout::new();
+    playout.set_experiments(experiments);
     let mut session = u64::MAX;
     let mut avg_fill = 0.0f32;
     let mut beep = Beep::default();
@@ -573,6 +598,7 @@ fn start_audio(
                 // New session: sequence numbers restart, start a fresh buffer.
                 session = p.session;
                 playout = Playout::new();
+                playout.set_experiments(experiments);
             }
             playout.push(p.seq, p.remote_period as usize, &p.frame);
         }

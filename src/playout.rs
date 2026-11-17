@@ -190,6 +190,7 @@ impl PlayoutStats {
 }
 
 pub struct Playout {
+    experiments: crate::experiments::Experiments,
     pub jb: JitterBuffer,
     frame: Frame,
     pos: usize,
@@ -243,8 +244,14 @@ fn hermite(h: &[f32; 4], t: f32) -> f32 {
 }
 
 impl Playout {
+    /// Applies experiment toggles (night run). Call before rendering.
+    pub fn set_experiments(&mut self, e: crate::experiments::Experiments) {
+        self.experiments = e;
+    }
+
     pub fn new() -> Self {
         Playout {
+            experiments: Default::default(),
             jb: JitterBuffer::new(),
             frame: [0; FRAME_SAMPLES],
             pos: FRAME_SAMPLES,

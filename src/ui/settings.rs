@@ -224,6 +224,9 @@ fn draw(sh: &mut Shell, ui: &mut egui::Ui) {
             ui.end_row();
         });
 
+    ui.add_space(8.0);
+    experiments_section(sh, ui);
+
     if let Some(remote) = sh.snapshot.remote.clone() {
         ui.add_space(8.0);
         remote_section(sh, ui, &remote);
@@ -270,6 +273,35 @@ fn draw(sh: &mut Shell, ui: &mut egui::Ui) {
     ui.add_space(12.0);
     ui.separator();
     forget_section(sh, ui);
+}
+
+/// "Experimenten": night-run toggles, all off by default, local only.
+fn experiments_section(sh: &mut Shell, ui: &mut egui::Ui) {
+    egui::CollapsingHeader::new("Experimenten")
+        .default_open(sh.config.experiments.any_on())
+        .show(ui, |ui| {
+            if crate::experiments::LIST.is_empty() {
+                ui.label("Geen experimenten in deze versie.");
+                return;
+            }
+            ui.colored_label(
+                WARN,
+                "Onbewezen verbeteringen. Zet ze een voor een aan en meet het verschil (Rondetijd meten). Wijzigen herstart de audio kort.",
+            );
+            let mut e = sh.config.experiments;
+            let mut changed = false;
+            for info in crate::experiments::LIST {
+                let mut on = (info.get)(&e);
+                if ui.checkbox(&mut on, info.label).on_hover_text(info.description).changed() {
+                    (info.set)(&mut e, on);
+                    changed = true;
+                }
+            }
+            if changed {
+                sh.edit_config(|c| c.experiments = e);
+                sh.send(UiCommand::SetExperiments(e));
+            }
+        });
 }
 
 /// "Andere pc": view and change the paired PC's settings (M9).
@@ -418,6 +450,7 @@ fn stats_text(sh: &Shell) -> String {
     for (label, value) in sh.snapshot.stats.rows() {
         out.push_str(&format!("{label}: {value}\n"));
     }
+    out.push_str(&format!("Experimenten: {}\n", c.experiments.summary()));
     out
 }
 

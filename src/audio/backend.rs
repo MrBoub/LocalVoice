@@ -105,6 +105,8 @@ pub struct WasapiBackend {
     /// "Lage-latency modus": try exclusive mode, fall back to shared mode
     /// with a notice in [`StreamInfo::notice`].
     pub low_latency: bool,
+    /// Experiment toggles that affect how devices are opened (night run).
+    pub experiments: crate::experiments::Experiments,
     /// Error that ended the last stream thread (Dutch-prefixed, for logs).
     pub last_error: Arc<std::sync::Mutex<Option<String>>>,
     /// Set when a stream ended with `AUDCLNT_E_DEVICE_INVALIDATED` /

@@ -8,6 +8,7 @@ pub mod cli;
 pub mod config;
 pub mod crypto;
 pub mod engine;
+pub mod experiments;
 pub mod gate;
 pub mod harness;
 pub mod jitter;
