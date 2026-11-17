@@ -34,7 +34,7 @@ pub struct FormatCandidate {
 }
 
 impl FormatCandidate {
-    const fn new(channels: u16, sample: SampleFormat, valid_bits: u16) -> Self {
+    pub const fn new(channels: u16, sample: SampleFormat, valid_bits: u16) -> Self {
         FormatCandidate {
             channels,
             sample,
@@ -56,14 +56,18 @@ impl FormatCandidate {
 /// Exclusive-mode formats in order of preference: the smallest format first
 /// (spec "Lage-latency modus: exclusive mode met het kleinste ondersteunde
 /// formaat"). Mono before stereo (headset mics are often mono; render devices
-/// are usually stereo-only and will skip the mono entries), then i16, i32 (32
-/// and 24 valid bits), f32. All are 48 kHz.
-pub const EXCLUSIVE_CANDIDATES: [FormatCandidate; 8] = [
+/// are usually stereo-only and will skip the mono entries), then i16, packed
+/// 24-bit (3-byte container, common on USB devices), i32 (32 and 24 valid
+/// bits), f32. All are 48 kHz. The device's own native format (from
+/// `PKEY_AudioEngine_DeviceFormat`) is tried before these when it is 48 kHz.
+pub const EXCLUSIVE_CANDIDATES: [FormatCandidate; 10] = [
     FormatCandidate::new(1, SampleFormat::I16, 16),
+    FormatCandidate::new(1, SampleFormat::I24, 24),
     FormatCandidate::new(1, SampleFormat::I32, 32),
     FormatCandidate::new(1, SampleFormat::I32, 24),
     FormatCandidate::new(1, SampleFormat::F32, 32),
     FormatCandidate::new(2, SampleFormat::I16, 16),
+    FormatCandidate::new(2, SampleFormat::I24, 24),
     FormatCandidate::new(2, SampleFormat::I32, 32),
     FormatCandidate::new(2, SampleFormat::I32, 24),
     FormatCandidate::new(2, SampleFormat::F32, 32),
@@ -143,13 +147,14 @@ mod tests {
         let first_stereo = c.iter().position(|f| f.channels == 2).unwrap();
         assert!(c[..first_stereo].iter().all(|f| f.channels == 1));
         assert!(c[first_stereo..].iter().all(|f| f.channels == 2));
-        // Within a channel count: i16, i32/32, i32/24, f32.
+        // Within a channel count: i16, i24 packed, i32/32, i32/24, f32.
         for half in [&c[..first_stereo], &c[first_stereo..]] {
             let order: Vec<_> = half.iter().map(|f| (f.sample, f.valid_bits)).collect();
             assert_eq!(
                 order,
                 vec![
                     (SampleFormat::I16, 16),
+                    (SampleFormat::I24, 24),
                     (SampleFormat::I32, 32),
                     (SampleFormat::I32, 24),
                     (SampleFormat::F32, 32),

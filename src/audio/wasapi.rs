@@ -38,6 +38,7 @@ use windows::Win32::System::Threading::{
     AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW, CreateEventW,
     WaitForSingleObject,
 };
+use windows::Win32::System::Variant::VT_BLOB;
 
 pub use super::backend::DeviceEntry;
 use super::convert::{DeviceFormat, SampleFormat};
@@ -309,6 +310,7 @@ unsafe fn parse_format(ptr: *const WAVEFORMATEX) -> Option<DeviceFormat> {
     let sample = match (is_float, bits) {
         (true, 32) => SampleFormat::F32,
         (false, 16) => SampleFormat::I16,
+        (false, 24) => SampleFormat::I24,
         (false, 32) => SampleFormat::I32,
         _ => return None,
     };
@@ -317,6 +319,43 @@ unsafe fn parse_format(ptr: *const WAVEFORMATEX) -> Option<DeviceFormat> {
         channels: wf.nChannels,
         sample,
     })
+}
+
+/// The device's native format (`PKEY_AudioEngine_DeviceFormat`: what the
+/// Windows audio engine itself sends to / receives from the driver), as an
+/// exclusive-mode candidate plus a description for diagnostics. That is the
+/// format a driver is most likely to accept in exclusive mode, e.g. packed
+/// 24-bit stereo on many USB headsets. `None` if unreadable or unusable.
+unsafe fn native_format(device: &IMMDevice) -> Option<(DeviceFormat, FormatCandidate)> {
+    let store = device.OpenPropertyStore(STGM_READ).ok()?;
+    let value = store.GetValue(&PKEY_AudioEngine_DeviceFormat).ok()?;
+    let raw = &value.Anonymous.Anonymous;
+    if raw.vt != VT_BLOB {
+        return None;
+    }
+    let blob = raw.Anonymous.blob;
+    let len = blob.cbSize as usize;
+    if blob.pBlobData.is_null() || len < std::mem::size_of::<WAVEFORMATEX>() {
+        return None;
+    }
+    let ptr = blob.pBlobData as *const WAVEFORMATEX;
+    let wf = std::ptr::read_unaligned(ptr);
+    let extensible = wf.wFormatTag as u32 == WAVE_FORMAT_EXTENSIBLE;
+    if extensible && len < std::mem::size_of::<WAVEFORMATEXTENSIBLE>() {
+        return None;
+    }
+    let fmt = parse_format(ptr)?;
+    let valid_bits = if extensible {
+        let ext = std::ptr::read_unaligned(ptr as *const WAVEFORMATEXTENSIBLE);
+        match ext.Samples.wValidBitsPerSample {
+            0 => wf.wBitsPerSample,
+            v => v,
+        }
+    } else {
+        wf.wBitsPerSample
+    };
+    let candidate = FormatCandidate::new(fmt.channels, fmt.sample, valid_bits);
+    Some((fmt, candidate))
 }
 
 fn float_format(rate: u32, channels: u16) -> WAVEFORMATEXTENSIBLE {
@@ -444,13 +483,29 @@ impl Endpoint {
         let mut min_hns = 0i64;
         client.GetDevicePeriod(None, Some(&mut min_hns))?;
 
-        let (candidate, wfx) = EXCLUSIVE_CANDIDATES
-            .iter()
-            .map(|&c| (c, candidate_format(c, INTERNAL_RATE)))
+        // The device's native format first (if 48 kHz), then the fixed list.
+        let native = native_format(device);
+        let native_48k = native
+            .filter(|(f, _)| f.sample_rate == INTERNAL_RATE)
+            .map(|(_, c)| c);
+        let (candidate, wfx) = native_48k
+            .into_iter()
+            .chain(EXCLUSIVE_CANDIDATES)
+            .map(|c| (c, candidate_format(c, INTERNAL_RATE)))
             .find(|(_, wfx)| {
                 client.IsFormatSupported(AUDCLNT_SHAREMODE_EXCLUSIVE, &wfx.Format, None) == S_OK
             })
-            .ok_or_else(|| unsupported("geen 48 kHz exclusive-formaat"))?;
+            .ok_or_else(|| {
+                let dev = native.map_or("onbekend".to_string(), |(f, c)| {
+                    format!(
+                        "{} Hz, {} ch, {:?} ({} bit)",
+                        f.sample_rate, f.channels, f.sample, c.valid_bits
+                    )
+                });
+                unsupported(&format!(
+                    "geen 48 kHz exclusive-formaat; apparaatformaat {dev}"
+                ))
+            })?;
 
         let init = |client: &IAudioClient, hns: i64| {
             client.Initialize(
@@ -694,7 +749,10 @@ pub fn open_with_fallback(
             Ok(ep) => ep,
             Err(e) => match exclusive_unavailable(&e) {
                 Some(why) => {
-                    exclusive_notice = Some(why.notice());
+                    // The technical reason goes along into the log: it tells
+                    // whether a format, the period or another app was the
+                    // problem.
+                    exclusive_notice = Some(format!("{} [{dir:?}: {e}]", why.notice()));
                     Endpoint::open(dir, device_id, ShareMode::Shared)?
                 }
                 None => return Err(e),
@@ -703,9 +761,9 @@ pub fn open_with_fallback(
     } else {
         Endpoint::open(dir, device_id, ShareMode::Shared)?
     };
-    let notices: Vec<&str> = ep
+    let notices: Vec<String> = ep
         .fell_back_to_default
-        .then(|| fallback_notice(dir))
+        .then(|| fallback_notice(dir).to_string())
         .into_iter()
         .chain(exclusive_notice)
         .collect();
