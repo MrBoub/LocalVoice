@@ -344,6 +344,9 @@ pub struct Scenario {
     pub pairing: Pairing,
     /// Simulate sleep/IP change on A this many seconds into the measurement.
     pub network_change_at: Option<f64>,
+    /// Restart A's audio devices this many seconds into the measurement
+    /// (device change, settings change). The session must survive it.
+    pub audio_restart_at: Option<f64>,
     /// Pass criteria.
     pub max_median_latency_ms: f64,
     pub max_glitches: usize,
@@ -495,12 +498,27 @@ pub fn run(s: &Scenario) -> Result<ScenarioReport, String> {
         }
     }
 
+    let b_late_before = b.snapshot().late;
     if let Some(at) = s.network_change_at {
         thread::sleep(Duration::from_secs_f64(at));
         a.network_changed();
         thread::sleep(Duration::from_secs_f64((s.seconds - at).max(0.0)));
+    } else if let Some(at) = s.audio_restart_at {
+        thread::sleep(Duration::from_secs_f64(at));
+        if let Err(e) = a.restart_audio(&be_a) {
+            failures.push(format!("audio herstarten mislukt: {e}"));
+        }
+        thread::sleep(Duration::from_secs_f64((s.seconds - at).max(0.0)));
     } else {
         thread::sleep(Duration::from_secs_f64(s.seconds));
+    }
+    // A sender's audio restart must not look like a burst of "late"
+    // packets to the receiver (sequence numbers must continue).
+    if s.audio_restart_at.is_some() && b.snapshot().late > b_late_before + 2 {
+        failures.push(format!(
+            "ontvanger B zag {} te late pakketten na de audio-herstart van A",
+            b.snapshot().late - b_late_before
+        ));
     }
     let (snap_a, snap_b) = (a.snapshot(), b.snapshot());
     let alive = a.audio_alive() && b.audio_alive();
@@ -611,6 +629,7 @@ pub fn standard_scenarios(scale: f64) -> Vec<Scenario> {
             net: NetCfg::default(),
             pairing: Pairing::PrePaired,
             network_change_at: None,
+            audio_restart_at: None,
             max_median_latency_ms: max_lat,
             max_glitches: 0,
             missing_tones_ok: 0,
@@ -652,6 +671,33 @@ pub fn standard_scenarios(scale: f64) -> Vec<Scenario> {
             // Each lost packet may cost one (faded) dropout.
             max_glitches: (secs * 200.0 * 0.005 * 3.0) as usize + 2,
             ..base("netwerkjitter 2 ms + 0,5% verlies", std_a(), std_b(), 55.0)
+        },
+        Scenario {
+            audio_restart_at: Some(secs / 2.0),
+            // The closed device period itself is a gap of ~1 tone fragment.
+            max_glitches: 60,
+            missing_tones_ok: 1,
+            ..base(
+                "audio herstarten halverwege (apparaat of instelling gewijzigd)",
+                std_a(),
+                std_b(),
+                55.0,
+            )
+        },
+        Scenario {
+            pairing: Pairing::ViaCode,
+            net: NetCfg {
+                base_ms: 0.3,
+                jitter_ms: 1.0,
+                loss: 0.15,
+                seed: 7,
+            },
+            // The point is that pairing survives lost handshake messages;
+            // 15% audio loss is of course audible.
+            max_glitches: 5000,
+            max_median_latency_ms: 80.0,
+            missing_tones_ok: 3,
+            ..base("koppelen bij 15% pakketverlies", std_a(), std_b(), 80.0)
         },
         Scenario {
             network_change_at: Some(secs / 2.0),

@@ -209,7 +209,15 @@ impl Playout {
             // Start once the buffer holds the target plus one sender burst:
             // right after starting a render takes about that much, so the
             // first trough lands on the target instead of below it.
-            if self.fill() < self.target() + self.remote_period.max(FRAME_SAMPLES) {
+            let start_at = self.target() + self.remote_period.max(FRAME_SAMPLES);
+            // A backlog (packets that piled up while the device was being
+            // opened) would only add latency: keep just what we start with.
+            while self.fill() > start_at + FRAME_SAMPLES && self.jb.queued_frames() > 1 {
+                let mut scratch = [0i16; FRAME_SAMPLES];
+                self.jb.pop(&mut scratch);
+                self.stats.skipped_frames += 1;
+            }
+            if self.fill() < start_at {
                 out.fill(0);
                 return;
             }
@@ -365,6 +373,12 @@ impl Playout {
             // the target minus one period are expected and left alone.
             self.stall_pending = (2 * SAFETY - trough).div_ceil(FRAME_SAMPLES);
             self.skip_pending = 0;
+            // A near-empty dip means the reserve was too small (wireless
+            // headsets deliver mic audio in irregular bursts): add 1 ms, so we
+            // don't oscillate between refilling and trimming.
+            if self.windows >= SETTLE_WINDOWS {
+                self.headroom = (self.headroom + (SAMPLE_RATE / 1000) as f64).min(MAX_HEADROOM);
+            }
         }
         if low > target + SKIP_THRESHOLD && low != usize::MAX {
             // Far too much buffered, consistently for 2 s: drop whole frames

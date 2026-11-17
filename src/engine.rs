@@ -198,12 +198,17 @@ struct Shared {
     active: Mutex<Option<Arc<Active>>>,
     active_gen: AtomicU64,
     muted: AtomicBool,
+    /// Next audio sequence number. Lives here, not in the capture callback,
+    /// so it keeps counting across audio restarts: the receiver's session
+    /// stays the same, and a restart at 0 looked like 20+ "late" packets.
+    audio_seq: AtomicU64,
     /// Pending mute feedback tone: 0 none, 1 "muted" (low), 2 "unmuted" (high).
     beep: AtomicU32,
     volume: AtomicU32,
     sensitivity: AtomicU32,
     remote_level: RemoteLevel,
     gate_open: AtomicBool,
+    gate: Mutex<Gate>,
     /// Gate noise floor / mic level in dBFS, as f32 bits.
     gate_floor_db: AtomicU32,
     gate_level_db: AtomicU32,
@@ -304,11 +309,13 @@ impl Engine {
             active: Mutex::new(None),
             active_gen: AtomicU64::new(0),
             muted: AtomicBool::new(false),
+            audio_seq: AtomicU64::new(0),
             beep: AtomicU32::new(0),
             volume: AtomicU32::new(f32_bits(cfg.volume)),
             sensitivity: AtomicU32::new(f32_bits(cfg.sensitivity)),
             remote_level: RemoteLevel::new(),
             gate_open: AtomicBool::new(false),
+            gate: Mutex::new(Gate::new(SAMPLE_RATE)),
             gate_floor_db: AtomicU32::new(f32_bits(-90.0)),
             gate_level_db: AtomicU32::new(f32_bits(-90.0)),
             state: Mutex::new(EngineState {
@@ -483,11 +490,9 @@ fn start_audio(
     // Capture: frame -> gate -> mute -> encrypt -> send.
     let sh = shared.clone();
     let tx = socket.try_clone().map_err(|e| e.to_string())?;
-    let mut gate = Gate::new(SAMPLE_RATE);
     let mut cache = ActiveCache::new();
     let mut frame: Frame = [0; FRAME_SAMPLES];
     let mut filled = 0usize;
-    let mut seq = 0u64;
     let mut plain = [0u8; AUDIO_PLAIN_LEN];
     let mut packet = [0u8; MAX_PACKET];
     let capture_cb = Box::new(move |mut mono: &[i16], period: u32| {
@@ -501,6 +506,10 @@ fn start_audio(
                 continue;
             }
             filled = 0;
+            // The gate lives in `Shared` so what it learned (noise floor,
+            // bleed ratio) survives audio restarts. Only this thread locks it
+            // (the previous capture thread has stopped), so it never waits.
+            let mut gate = sh.gate.lock().unwrap_or_else(|e| e.into_inner());
             gate.set_sensitivity(f32::from_bits(sh.sensitivity.load(Ordering::Relaxed)));
             gate.set_remote_level(sh.remote_level.load());
             gate.process(&mut frame);
@@ -515,8 +524,8 @@ fn start_audio(
             let Some(active) = cache.get(&sh) else {
                 continue;
             };
+            let seq = sh.audio_seq.fetch_add(1, Ordering::Relaxed);
             encode_audio_plain(seq, period, &frame, &mut plain);
-            seq += 1;
             if let Ok((counter, len)) = active
                 .transport
                 .seal_next(&plain, &mut packet[HEADER_LEN..])
@@ -651,10 +660,24 @@ impl Beep {
 // ---------------------------------------------------------------------------
 // Net thread
 
+/// Pairing runs over plain UDP, so lost messages are handled here:
+/// * the initiator restarts the handshake if it has not finished after 1 s;
+/// * once finished, the initiator re-sends its last message (msg 3) a few
+///   times, in case that one got lost and the responder is still waiting.
+///
+/// Duplicates are harmless: a finished side ignores them.
 struct PairingState {
     hs: Pairing,
     addr: SocketAddr,
+    initiator: bool,
+    last_sent: Vec<u8>,
+    sent_at: Instant,
+    resends: u32,
 }
+
+const PAIR_RESTART_AFTER: Duration = Duration::from_secs(1);
+const PAIR_RESEND_EVERY: Duration = Duration::from_millis(300);
+const PAIR_MAX_RESENDS: u32 = 5;
 
 struct NetThread {
     socket: UdpSocket,
@@ -749,6 +772,50 @@ impl NetThread {
             for action in self.link.poll(now) {
                 self.on_action(action);
             }
+            self.pairing_tick();
+        }
+    }
+
+    /// Starts (or restarts) pairing as initiator: sends message 1.
+    fn start_pairing_with(&mut self, addr: SocketAddr) {
+        let Ok(mut hs) = Pairing::initiator(&self.identity) else {
+            return;
+        };
+        if let Some(pkt) = self.handshake_packet(|o| hs.write_message(o)) {
+            self.send(&pkt, addr);
+            self.pairing = Some(PairingState {
+                hs,
+                addr,
+                initiator: true,
+                last_sent: pkt,
+                sent_at: Instant::now(),
+                resends: 0,
+            });
+        }
+    }
+
+    /// Retries for lost pairing messages (see [`PairingState`]).
+    fn pairing_tick(&mut self) {
+        if !self.link.pairing_window_open(self.now()) {
+            return;
+        }
+        let Some(p) = self.pairing.as_mut() else {
+            return;
+        };
+        if !p.initiator {
+            return;
+        }
+        if !p.hs.is_finished() {
+            if p.sent_at.elapsed() >= PAIR_RESTART_AFTER {
+                let addr = p.addr;
+                crate::logfile::line(format!("[{}] koppelen: geen antwoord, opnieuw", self.me));
+                self.start_pairing_with(addr);
+            }
+        } else if p.resends < PAIR_MAX_RESENDS && p.sent_at.elapsed() >= PAIR_RESEND_EVERY {
+            p.resends += 1;
+            p.sent_at = Instant::now();
+            let (pkt, addr) = (p.last_sent.clone(), p.addr);
+            self.send(&pkt, addr);
         }
     }
 
@@ -904,10 +971,18 @@ impl NetThread {
                 if hs.read_message(payload).is_err() {
                     return;
                 }
-                if let Some(pkt) = self.handshake_packet(|o| hs.write_message(o)) {
-                    self.send(&pkt, from);
-                }
-                self.pairing = Some(PairingState { hs, addr: from });
+                let Some(pkt) = self.handshake_packet(|o| hs.write_message(o)) else {
+                    return;
+                };
+                self.send(&pkt, from);
+                self.pairing = Some(PairingState {
+                    hs,
+                    addr: from,
+                    initiator: false,
+                    last_sent: pkt,
+                    sent_at: Instant::now(),
+                    resends: 0,
+                });
             }
             HandshakeKind::PairMsg2 | HandshakeKind::PairMsg3 => {
                 let Some(mut p) = self.pairing.take() else {
@@ -920,6 +995,8 @@ impl NetThread {
                 if p.hs.is_my_turn() {
                     if let Some(pkt) = self.handshake_packet(|o| p.hs.write_message(o)) {
                         self.send(&pkt, from);
+                        p.last_sent = pkt;
+                        p.sent_at = Instant::now();
                     }
                 }
                 if p.hs.is_finished() {
@@ -1018,13 +1095,7 @@ impl NetThread {
             Action::PairingCandidate { fingerprint, addr } => {
                 let busy = self.pairing.is_some();
                 if !busy && crate::link::initiates_handshake(self.me, fingerprint) {
-                    let Ok(mut hs) = Pairing::initiator(&self.identity) else {
-                        return;
-                    };
-                    if let Some(pkt) = self.handshake_packet(|o| hs.write_message(o)) {
-                        self.send(&pkt, addr);
-                        self.pairing = Some(PairingState { hs, addr });
-                    }
+                    self.start_pairing_with(addr);
                 }
             }
             Action::PairingWindowClosed => {

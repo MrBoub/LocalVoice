@@ -59,10 +59,12 @@ impl StreamInfo {
             self.period_ms(),
             self.period_frames,
             self.buffer_frames,
-            if self.low_latency {
-                "low-latency"
+            if self.low_latency && self.period_frames == self.buffer_frames {
+                "exclusive"
+            } else if self.low_latency {
+                "gedeeld (kleinste periode)"
             } else {
-                "standaard"
+                "gedeeld"
             },
         )
     }

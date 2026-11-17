@@ -19,11 +19,12 @@ use std::time::{Duration, Instant};
 
 use crate::audio::backend::{DeviceEntry, WasapiBackend};
 use crate::audio::wasapi::ComGuard;
+use crate::audio::wasapi::Direction;
 use crate::config::{self, encode_hex32, PairedPeer};
 use crate::crypto::{fingerprint, DpapiKeyStore, Identity};
 use crate::engine::{Engine, EngineConfig, EngineState, PairingUi};
 use crate::link::LinkStatus;
-use crate::platform::device_notify::DeviceWatcher;
+use crate::platform::device_notify::{DeviceEvent, DeviceWatcher};
 use crate::platform::instance::{notify_existing, SingleInstance};
 use crate::platform::power::{SystemEvent, SystemWatcher};
 use crate::platform::{autostart, firewall};
@@ -174,9 +175,10 @@ impl Control {
     fn run(mut self, quit: &AtomicBool) {
         // COM for the device watcher callbacks registered from this thread.
         let _com = ComGuard::new();
-        let watcher = DeviceWatcher::new(|_| {}).ok();
-        let device_gen = watcher.as_ref().map(|d| d.generation_handle());
-        let mut seen_gen = device_gen.as_ref().map_or(0, |g| g.load(Ordering::Relaxed));
+        let (dev_tx, dev_rx) = mpsc::channel::<DeviceEvent>();
+        let _watcher = DeviceWatcher::with_channel(dev_tx).ok();
+        // Set when a device event concerns a device we actually use.
+        let mut device_changed = false;
         let (sys_tx, sys_rx) = mpsc::channel::<SystemEvent>();
         let _system = SystemWatcher::with_channel(sys_tx).ok();
 
@@ -203,13 +205,34 @@ impl Control {
                 self.engine.network_changed();
             }
 
-            // Default device changed, or a stream died (unplugged headset).
-            let gen = device_gen.as_ref().map_or(0, |g| g.load(Ordering::Relaxed));
-            let device_changed = gen != seen_gen;
-            if (device_changed || !self.engine.audio_alive())
-                && self.last_audio_try.elapsed() >= AUDIO_RETRY
-            {
-                seen_gen = gen;
+            // Only events about the devices we use (or should use) count:
+            // Windows and headset software send many unrelated ones.
+            let mut list_changed = false;
+            while let Ok(ev) = dev_rx.try_recv() {
+                list_changed = true;
+                if let Some(why) = self.device_event_matters(&ev) {
+                    crate::logfile::line(format!("Apparaatwijziging: {why}"));
+                    device_changed = true;
+                }
+            }
+            if list_changed && !device_changed {
+                let (c, r) = WasapiBackend::list_devices();
+                self.side.update(|s| {
+                    s.capture_devices = devices(c);
+                    s.render_devices = devices(r);
+                });
+            }
+            let died = !self.engine.audio_alive();
+            if (device_changed || died) && self.last_audio_try.elapsed() >= AUDIO_RETRY {
+                if died {
+                    crate::logfile::line(format!(
+                        "Audio-stream gestopt: {}",
+                        self.backend
+                            .last_error()
+                            .unwrap_or_else(|| "onbekend".into())
+                    ));
+                }
+                device_changed = false;
                 self.restart_audio();
                 let (c, r) = WasapiBackend::list_devices();
                 self.side.update(|s| {
@@ -222,6 +245,41 @@ impl Control {
             thread::sleep(Duration::from_millis(100));
         }
         self.engine.stop();
+    }
+
+    /// Why a device event should reopen our streams, or `None` to ignore it.
+    fn device_event_matters(&self, ev: &DeviceEvent) -> Option<String> {
+        let st = self.engine.state();
+        let current = |info: &Option<crate::audio::backend::StreamInfo>| {
+            info.as_ref()
+                .map(|i| i.device_id.clone())
+                .unwrap_or_default()
+        };
+        let (cap_now, ren_now) = (current(&st.capture), current(&st.render));
+        match ev {
+            DeviceEvent::DefaultChanged { flow, device_id } => {
+                let (configured, now) = match flow {
+                    Direction::Capture => (&self.backend.capture_device, &cap_now),
+                    Direction::Render => (&self.backend.render_device, &ren_now),
+                };
+                // Only when we follow the Windows default and it really moved.
+                (configured.is_none() && device_id.as_deref() != Some(now.as_str()))
+                    .then(|| format!("Windows-standaard voor {flow:?} gewijzigd"))
+            }
+            DeviceEvent::StateChanged { device_id, state } => (device_id == &cap_now
+                || device_id == &ren_now)
+                .then(|| format!("gebruikt apparaat veranderde van status ({state})")),
+            DeviceEvent::Removed { device_id } => (device_id == &cap_now || device_id == &ren_now)
+                .then(|| "gebruikt apparaat verwijderd".to_string()),
+            DeviceEvent::Added { device_id } => {
+                // A chosen device that was missing came back.
+                let wanted = [&self.backend.capture_device, &self.backend.render_device];
+                wanted
+                    .iter()
+                    .any(|w| w.as_deref() == Some(device_id.as_str()))
+                    .then(|| "gekozen apparaat weer aangesloten".to_string())
+            }
+        }
     }
 
     fn restart_audio(&mut self) {

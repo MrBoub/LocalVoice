@@ -73,7 +73,7 @@ pub struct Recording {
 pub struct SimBackend {
     pub capture: SimDevice,
     pub render: SimDevice,
-    signal: Mutex<Option<Box<dyn Signal>>>,
+    signal: Arc<Mutex<Box<dyn Signal>>>,
     /// Moment capture sample 0 was taken, and the capture clock rate.
     pub capture_start: Arc<Mutex<Option<(Instant, f64)>>>,
     /// Worst wake-up lateness of the capture thread, ms.
@@ -86,7 +86,7 @@ impl SimBackend {
         SimBackend {
             capture,
             render,
-            signal: Mutex::new(Some(signal)),
+            signal: Arc::new(Mutex::new(signal)),
             capture_start: Arc::new(Mutex::new(None)),
             capture_max_late_ms: Arc::new(Mutex::new(0.0)),
             recording: Arc::new(Mutex::new(Recording::default())),
@@ -116,12 +116,10 @@ impl AudioBackend for SimBackend {
         stop: Arc<AtomicBool>,
         mut on_audio: CaptureFn,
     ) -> Result<(StreamInfo, JoinHandle<()>), String> {
-        let mut signal = self
-            .signal
-            .lock()
-            .unwrap()
-            .take()
-            .ok_or("sim capture already started")?;
+        // Restartable like a real device: the device clock (t0) keeps
+        // running, so after a restart we continue at "now" and the samples
+        // of the closed period are simply never captured.
+        let signal = self.signal.clone();
         let dev = self.capture.clone();
         let start_slot = self.capture_start.clone();
         let late_slot = self.capture_max_late_ms.clone();
@@ -131,9 +129,12 @@ impl AudioBackend for SimBackend {
                 let rate = dev.rate();
                 let period = dev.period as u64;
                 let mut buf = vec![0i16; dev.period as usize];
-                let t0 = Instant::now();
-                *start_slot.lock().unwrap() = Some((t0, rate));
-                let mut n = 0u64;
+                let t0 = start_slot
+                    .lock()
+                    .unwrap()
+                    .get_or_insert((Instant::now(), rate))
+                    .0;
+                let mut n = (t0.elapsed().as_secs_f64() * rate / period as f64).ceil() as u64;
                 let mut max_late = 0.0f64;
                 while !stop.load(Ordering::Relaxed) {
                     // Period n is complete once its last sample has been taken.
@@ -141,7 +142,7 @@ impl AudioBackend for SimBackend {
                     if n.is_multiple_of(100) {
                         *late_slot.lock().unwrap() = max_late;
                     }
-                    signal.generate(n * period, &mut buf);
+                    signal.lock().unwrap().generate(n * period, &mut buf);
                     on_audio(&buf, dev.period);
                     n += 1;
                 }
@@ -165,26 +166,28 @@ impl AudioBackend for SimBackend {
                 let rate = dev.rate();
                 let period = dev.period as u64;
                 let mut out = vec![0i16; buffer as usize];
-                let t0 = Instant::now();
-                {
+                let (t0, mut written) = {
                     let mut r = rec.lock().unwrap();
-                    r.start = Some(t0);
+                    let t0 = *r.start.get_or_insert_with(Instant::now);
                     r.rate = rate;
                     r.samples.reserve(rate as usize * 60);
-                }
-                let mut written = 0u64; // samples handed to the device so far
-                let mut n = 0u64;
+                    (t0, r.samples.len() as u64) // samples handed to the device so far
+                };
+                // After a restart, resume on the device clock; the gap plays silence.
+                let mut n = (t0.elapsed().as_secs_f64() * rate / period as f64).ceil() as u64;
+                let mut restarted = written > 0;
                 while !stop.load(Ordering::Relaxed) {
                     let played = n * period; // the device clock never stops
                     let mut r = rec.lock().unwrap();
                     if written < played {
                         // Device ran dry: it played silence for the gap.
-                        if written > 0 {
+                        if written > 0 && !restarted {
                             r.device_underruns += 1;
                         }
                         r.samples.resize(played as usize, 0);
                         written = played;
                     }
+                    restarted = false;
                     let padding = written - played;
                     let room = (buffer - padding) as usize;
                     let k = fill(&mut out[..room], padding as u32, dev.period).min(room);
