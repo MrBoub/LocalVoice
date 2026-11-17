@@ -1,0 +1,6 @@
+# Pinned so CI and local builds use the same compiler and clippy lints.
+# Bump deliberately (and fix new lints) rather than by surprise.
+[toolchain]
+channel = "1.97.0"
+components = ["clippy", "rustfmt"]
+targets = ["x86_64-pc-windows-msvc"]
