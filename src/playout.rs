@@ -47,6 +47,12 @@ const SKIP_THRESHOLD: usize = SAMPLE_RATE as usize / 200;
 const QUIET_PEAK: i16 = 1000;
 /// Force a pending skip after this many windows even if it never gets quiet.
 const SKIP_MAX_WAIT: u32 = 4;
+/// Force a pending stall sooner: running dry would be worse than a gap.
+const STALL_MAX_WAIT: u32 = 2;
+/// Windows of trough history (4 x 0.5 s). Equal-period devices dip only
+/// when a render event and a sender burst swap order, which may happen in
+/// every other window; steering on the minimum over 2 s sees those dips.
+const HISTORY: usize = 4;
 
 /// Gain ramp steps per sample.
 const FADE_IN_STEP: f32 = 1.0 / 48.0; // 1 ms
@@ -57,6 +63,8 @@ pub struct PlayoutStats {
     pub underruns: u64,
     pub concealed: u64,
     pub skipped_frames: u64,
+    /// Silent frames inserted to refill a buffer far below target.
+    pub stalled_frames: u64,
     /// Lowest fill in the last controller window, in samples.
     pub trough: usize,
     /// Current correction in ppm (+ = consuming faster).
@@ -76,7 +84,8 @@ impl PlayoutStats {
         if self.rendered == 0 {
             return 0.0;
         }
-        let extra = self.resampled + (self.skipped_frames * FRAME_SAMPLES as u64) as f64;
+        let extra = self.resampled
+            + (self.skipped_frames as f64 - self.stalled_frames as f64) * FRAME_SAMPLES as f64;
         extra / self.rendered as f64 * 1e6
     }
 }
@@ -104,6 +113,12 @@ pub struct Playout {
     integral: f64,
     skip_pending: usize,
     skip_wait: u32,
+    /// Silent frames still to insert (buffer far below target).
+    stall_pending: usize,
+    stall_wait: u32,
+    /// Troughs of the last few windows; their minimum steers the controller.
+    troughs: [usize; HISTORY],
+    trough_idx: usize,
     windows: u32,
     pub stats: PlayoutStats,
 }
@@ -147,6 +162,10 @@ impl Playout {
             integral: 0.0,
             skip_pending: 0,
             skip_wait: 0,
+            stall_pending: 0,
+            stall_wait: 0,
+            troughs: [usize::MAX; HISTORY],
+            trough_idx: 0,
             windows: 0,
             stats: PlayoutStats::default(),
         }
@@ -167,8 +186,14 @@ impl Playout {
     }
 
     /// The trough the controller aims for, in samples.
+    ///
+    /// At the "crossing" moment a render event can arrive just before the
+    /// sender's burst. That event still takes up to one render period plus
+    /// the device-queue margin (`SAFETY`) from the buffer, so the trough must
+    /// cover `min(burst, period)` *and* two safety margins. With only one
+    /// margin, precise timers (found on a quiet Windows PC) ran it dry.
     pub fn target(&self) -> usize {
-        SAFETY + self.remote_period.min(self.render_period) + self.headroom as usize
+        2 * SAFETY + self.remote_period.min(self.render_period) + self.headroom as usize
     }
 
     /// Samples ready to play: rest of the current frame + queued frames.
@@ -179,9 +204,10 @@ impl Playout {
     /// Fills `out` completely. Call once per device event.
     pub fn render(&mut self, out: &mut [i16]) {
         if !self.primed {
-            // Start once the buffer holds the full target plus one frame, so
-            // the controller does not have to slowly stretch up to the target.
-            if self.fill() < self.target() + FRAME_SAMPLES {
+            // Start once the buffer holds the target plus one sender burst:
+            // right after starting a render takes about that much, so the
+            // first trough lands on the target instead of below it.
+            if self.fill() < self.target() + self.remote_period.max(FRAME_SAMPLES) {
                 out.fill(0);
                 return;
             }
@@ -221,6 +247,19 @@ impl Playout {
     /// are dropped only if they are silent themselves and follow a silent
     /// frame, so removing them is inaudible (forced after SKIP_MAX_WAIT).
     fn pop_skipping(&mut self) -> Pop {
+        // Refill: play one frame of silence instead of consuming one, right
+        // after a quiet frame so it falls in a pause (forced if overdue).
+        if self.stall_pending > 0
+            && (self.last_peak < QUIET_PEAK || self.stall_wait >= STALL_MAX_WAIT)
+        {
+            self.stall_pending -= 1;
+            self.stats.stalled_frames += 1;
+            if self.stall_pending == 0 {
+                self.stall_wait = 0;
+            }
+            self.frame.fill(0);
+            return Pop::Audio;
+        }
         loop {
             let r = self.jb.pop(&mut self.frame);
             if r == Pop::Audio && self.skip_pending > 0 && self.jb.queued_frames() > 1 {
@@ -251,7 +290,11 @@ impl Playout {
                 if self.in_underrun {
                     // We had to play silence: keep that much more in reserve.
                     if self.windows >= SETTLE_WINDOWS {
-                        self.headroom = (self.headroom + self.empty_run as f64).min(MAX_HEADROOM);
+                        // One glitch raises the reserve by at most one frame:
+                        // the silence played can be much longer than the
+                        // shortfall that caused it.
+                        let bump = self.empty_run.min(FRAME_SAMPLES) as f64;
+                        self.headroom = (self.headroom + bump).min(MAX_HEADROOM);
                     }
                     self.in_underrun = false;
                     self.empty_run = 0;
@@ -303,18 +346,31 @@ impl Playout {
         if self.skip_pending > 0 {
             self.skip_wait += 1;
         }
+        if self.stall_pending > 0 {
+            self.stall_wait += 1;
+        }
+        self.troughs[self.trough_idx] = trough;
+        self.trough_idx = (self.trough_idx + 1) % HISTORY;
+        let low = self.troughs.iter().copied().min().unwrap_or(trough);
 
         self.headroom = (self.headroom - HEADROOM_DECAY).max(0.0);
         let target = self.target();
         self.stats.target = target;
-        if trough > target + SKIP_THRESHOLD {
-            // Far too much buffered: drop whole frames instead of slowly
-            // resampling it away. Hold the drift estimate meanwhile.
-            self.skip_pending = (trough - target) / FRAME_SAMPLES;
+        if self.primed && trough < SAFETY && self.stall_pending == 0 {
+            // Dangerously close to empty (a dip the slow controller cannot
+            // catch in time): insert silence in the next pause. Dips down to
+            // the target minus one period are expected and left alone.
+            self.stall_pending = (2 * SAFETY - trough).div_ceil(FRAME_SAMPLES);
+            self.skip_pending = 0;
+        }
+        if low > target + SKIP_THRESHOLD && low != usize::MAX {
+            // Far too much buffered, consistently for 2 s: drop whole frames
+            // instead of slowly resampling it away. Hold the drift estimate.
+            self.skip_pending = (low - target) / FRAME_SAMPLES;
             self.stats.ppm = self.integral;
             return;
         }
-        let err = trough as f64 - target as f64;
+        let err = low as f64 - target as f64;
         self.integral = (self.integral + KI * err).clamp(-MAX_PPM, MAX_PPM);
         self.stats.ppm = (KP * err + self.integral).clamp(-MAX_PPM, MAX_PPM);
     }
@@ -475,8 +531,9 @@ mod tests {
             effective_ppm: {
                 // Correction applied after warm-up only.
                 let w = stats_at_warmup.unwrap_or_default();
-                let extra = (p.stats.resampled - w.resampled)
-                    + ((p.stats.skipped_frames - w.skipped_frames) * FRAME_SAMPLES as u64) as f64;
+                let frames = (p.stats.skipped_frames - w.skipped_frames) as f64
+                    - (p.stats.stalled_frames - w.stalled_frames) as f64;
+                let extra = (p.stats.resampled - w.resampled) + frames * FRAME_SAMPLES as f64;
                 extra / (p.stats.rendered - w.rendered).max(1) as f64 * 1e6
             },
             concealed: p.stats.concealed,
@@ -541,7 +598,8 @@ mod tests {
         );
         // ~720 packets lost in 30 min; each may cost at most one glitch.
         assert!(r.underruns_after_warmup + r.concealed < 1000);
-        assert!(r.max_trough_ms_after_warmup < 25.0);
+        // Target is 2*SAFETY + 10 ms = 14 ms; one extra burst plus skip slack on top.
+        assert!(r.max_trough_ms_after_warmup < 27.0);
     }
 
     #[test]

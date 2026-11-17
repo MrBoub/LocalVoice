@@ -11,6 +11,10 @@ publish = false
 name = "LocalVoice"
 path = "src/main.rs"
 
+[[bin]]
+name = "LocalVoiceCli"
+path = "src/bin/cli.rs"
+
 [dependencies]
 blake2 = "0.10.6"
 getrandom = "0.2"

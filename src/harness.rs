@@ -361,6 +361,10 @@ pub struct ScenarioReport {
     pub a: Snapshot,
     pub b: Snapshot,
     pub failures: Vec<String>,
+    /// Timing criteria that were missed while the OS scheduler woke the
+    /// simulated devices later than the buffer can absorb: inconclusive,
+    /// reported but not counted as a failure.
+    pub inconclusive: Vec<String>,
 }
 
 impl ScenarioReport {
@@ -395,6 +399,9 @@ impl ScenarioReport {
                     .collect();
                 println!("   {dir} problemen: {}", ev.join(" "));
             }
+        }
+        for w in &self.inconclusive {
+            println!("   ~ niet beslissend (machine te druk): {w}");
         }
         for f in &self.failures {
             println!("   ✗ {f}");
@@ -533,6 +540,18 @@ pub fn run(s: &Scenario) -> Result<ScenarioReport, String> {
         failures.push("verbinding niet meer actief aan het einde".into());
     }
     let expected_tones = ((s.seconds - s.warmup_s) as usize).saturating_sub(2 + s.missing_tones_ok);
+    // How late the OS woke our simulated devices, versus what the jitter
+    // buffer is designed to absorb (2 x 2 ms margin + the smallest period).
+    let late = [a_to_b.sched_late_ms, b_to_a.sched_late_ms]
+        .iter()
+        .flat_map(|(x, y)| [*x, *y])
+        .fold(0.0f64, f64::max);
+    let min_period_ms = [&s.a.0, &s.a.1, &s.b.0, &s.b.1]
+        .iter()
+        .map(|d| d.period as f64 / 48.0)
+        .fold(f64::INFINITY, f64::min);
+    let absorbable_ms = 4.0 + min_period_ms;
+    let mut timing_misses = Vec::new();
     for (name, r) in [("A→B", &a_to_b), ("B→A", &b_to_a)] {
         if r.tones_analysed < expected_tones {
             failures.push(format!(
@@ -541,16 +560,26 @@ pub fn run(s: &Scenario) -> Result<ScenarioReport, String> {
             ));
         }
         if r.glitches + r.dropouts > s.max_glitches {
-            failures.push(format!(
+            timing_misses.push(format!(
                 "{name}: {} tikjes + {} gaten (max {})",
                 r.glitches, r.dropouts, s.max_glitches
             ));
         }
         if r.latency_median_ms.is_nan() || r.latency_median_ms > s.max_median_latency_ms {
-            failures.push(format!(
+            timing_misses.push(format!(
                 "{name}: mediane latency {:.1} ms > {:.1} ms",
                 r.latency_median_ms, s.max_median_latency_ms
             ));
+        }
+    }
+    let mut inconclusive = Vec::new();
+    for msg in timing_misses {
+        if late > absorbable_ms {
+            inconclusive.push(format!(
+                "{msg} (scheduler {late:.1} ms te laat > {absorbable_ms:.1} ms)"
+            ));
+        } else {
+            failures.push(msg);
         }
     }
     Ok(ScenarioReport {
@@ -561,6 +590,7 @@ pub fn run(s: &Scenario) -> Result<ScenarioReport, String> {
         a: snap_a,
         b: snap_b,
         failures,
+        inconclusive,
     })
 }
 

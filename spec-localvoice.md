@@ -317,6 +317,8 @@ Audio is in CI niet echt te testen. Daarom werken we in twee lagen:
 | D28 | Pakkettype | Na ontsleutelen exacte lengte per type controleren; audio-volgnummer zit ín de versleutelde payload | Het type-byte in de header is niet geauthenticeerd (snow heeft geen associated data); de header-teller is de nonce en wordt gedeeld met keepalives | Interview | 2026-11-17 |
 | D29 | Testharnas | Twee volledige engines in één proces met gesimuleerde geluidskaarten (eigen klok/periode), netwerk-emulator en echte UDP; analyse van latency, tikjes en gaten; draait in CI | Hele keten automatisch testbaar zonder hardware; vond meerdere echte bugs (opstart-headroom, skip midden in toon) | Interview | 2026-11-17 |
 | D30 | Diagnosemodus | `--console` draait dezelfde engine zonder UI | Testen op echte pc's kan zonder dat de tray-UI al bewezen werkt | Interview | 2026-11-17 |
+| D31 | Buffer-doel (herzien) | Doel = `2 × 2 ms + min(periode ander, eigen periode) + headroom`; na een underrun stijgt headroom met max. één frame; bij een dal < 2 ms wordt op een stil moment 5 ms stilte ingevoegd; regelaar en weggooien sturen op het laagste dal van de laatste 2 s; primen op doel + één zender-blok | Zelftest op de pc van de gebruiker (zeer nauwkeurige timers) liet zien dat het kruismoment een render-event plus de wachtrij-marge kost: met één marge liep de buffer leeg en schoot het doel daarna naar 32 ms | Interview | 2026-11-17 |
+| D32 | Twee executables | `LocalVoice.exe` (GUI-subsystem, tray) en `LocalVoiceCli.exe` (console) uit dezelfde code | Tray-app zonder consolevenster, en diagnosemodi waar PowerShell gewoon op wacht | Interview | 2026-11-17 |
 
 ---
 

@@ -112,6 +112,8 @@ pub struct Snapshot {
     pub sent: u64,
     pub received: u64,
     pub rejected: u64,
+    /// Encrypted sessions established so far (1 in a stable connection).
+    pub sessions: u64,
     pub remote_period_ms: f32,
     pub trough_ms: f32,
     pub target_ms: f32,
@@ -168,6 +170,7 @@ type PacketProducer = rtrb::Producer<RxPacket>;
 
 #[derive(Default)]
 struct Stats {
+    sessions: AtomicU64,
     sent: AtomicU64,
     received: AtomicU64,
     rejected: AtomicU64,
@@ -423,6 +426,7 @@ impl Engine {
             sent: l(&s.sent),
             received: l(&s.received),
             rejected: l(&s.rejected),
+            sessions: l(&s.sessions),
             remote_period_ms: r(&s.remote_period),
             trough_ms: r(&s.trough),
             target_ms: r(&s.target),
@@ -518,6 +522,10 @@ fn start_audio(
     let mut session = u64::MAX;
     let mut avg_fill = 0.0f32;
     let mut beep = Beep::default();
+    let debug = std::env::var_os("LOCALVOICE_DEBUG").is_some();
+    let mut last_dbg = (0u64, 0u64, 0u64, 0u64, 0u64);
+    let t0 = Instant::now();
+    let mut dbg_tick = Instant::now();
     let render_cb = Box::new(move |out: &mut [i16], padding: u32, period: u32| {
         let render_period = period as usize;
         while let Ok(p) = ring.pop() {
@@ -553,6 +561,25 @@ fn start_audio(
         }
         beep.mix(out);
 
+        if debug {
+            let ps = &playout.stats;
+            let now = (
+                ps.underruns,
+                ps.concealed,
+                ps.skipped_frames,
+                playout.jb.stats.late,
+                playout.jb.stats.resets,
+            );
+            if now != last_dbg || dbg_tick.elapsed() >= Duration::from_millis(500) {
+                dbg_tick = Instant::now();
+                eprintln!(
+                    "[render {:.3}s] underruns {} concealed {} skipped {} late {} resets {} | fill {} target {} trough {} ppm {:.0}",
+                    t0.elapsed().as_secs_f64(), now.0, now.1, now.2, now.3, now.4,
+                    playout.fill(), ps.target, ps.trough, ps.ppm
+                );
+                last_dbg = now;
+            }
+        }
         let st = &sh.stats;
         let fill = playout.fill() as f32;
         avg_fill += (fill - avg_fill) * 0.02;
@@ -780,6 +807,15 @@ impl NetThread {
         self.transport = Some(t.clone());
         self.replay = ReplayWindow::new();
         self.session_id += 1;
+        self.shared.stats.sessions.fetch_add(1, Ordering::Relaxed);
+        if std::env::var_os("LOCALVOICE_DEBUG").is_some() {
+            eprintln!(
+                "[{:?} {:.2}s] new session #{} with {addr}",
+                self.me,
+                self.now().as_secs_f64(),
+                self.session_id
+            );
+        }
         self.peer_addr = Some(addr);
         self.shared.set_active(Some(Active {
             transport: t,
@@ -938,6 +974,15 @@ impl NetThread {
     }
 
     fn on_action(&mut self, action: Action) {
+        if std::env::var_os("LOCALVOICE_DEBUG").is_some()
+            && !matches!(action, Action::SendBeacon(_) | Action::SendKeepalive { .. })
+        {
+            eprintln!(
+                "[{:?} {:.2}s] {action:?}",
+                self.me,
+                self.now().as_secs_f64()
+            );
+        }
         match action {
             Action::SendBeacon(b) => {
                 let mut pkt = [0u8; BEACON_PACKET_LEN];

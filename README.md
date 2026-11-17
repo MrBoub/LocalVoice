@@ -32,13 +32,19 @@ De exe is niet ondertekend. Windows SmartScreen toont bij de eerste start "Windo
 
 ## Gebruik
 
-| Commando | Wat |
+Het artifact bevat twee bestanden uit dezelfde code:
+
+- **`LocalVoice.exe`**: de tray-app (geen consolevenster). Dubbelklikken of laten autostarten.
+- **`LocalVoiceCli.exe`**: dezelfde app als gewone console-app, voor test en diagnose:
+
+| Commando (PowerShell, in de map van de exe) | Wat |
 |---|---|
-| `LocalVoice.exe` | De tray-app (normaal gebruik) |
-| `LocalVoice.exe --console` | Dezelfde engine zonder venster, statistieken in de terminal |
-| `LocalVoice.exe --console --pair` | ... en meteen koppelen (op beide pc's binnen 60 s starten) |
-| `LocalVoice.exe --loopback` | Microfoon → eigen headset (latency van je eigen hardware) |
-| `LocalVoice.exe --selftest` | Zelftest zonder headset: twee complete engines met gesimuleerde geluidskaarten en netwerk |
+| `.\LocalVoiceCli.exe --selftest` | Zelftest zonder headset: twee complete engines met gesimuleerde geluidskaarten en netwerk (~75 s) |
+| `.\LocalVoiceCli.exe --console` | De echte engine zonder venster, statistieken in de terminal |
+| `.\LocalVoiceCli.exe --console --pair` | ... en meteen koppelen (op beide pc's binnen 60 s starten) |
+| `.\LocalVoiceCli.exe --loopback` | Microfoon → eigen headset (latency van je eigen hardware) |
+
+Met de omgevingsvariabele `LOCALVOICE_DEBUG=1` logt de engine verbindings- en buffer-events naar de terminal.
 
 Instellingen en de koppeling staan in `%APPDATA%\LocalVoice\` (`config.toml`, `identity.key` versleuteld met DPAPI).
 
