@@ -72,12 +72,87 @@ const MAX_BUMP: usize = SAMPLE_RATE as usize / 200;
 const FADE_IN_STEP: f32 = 1.0 / 48.0; // 1 ms
 const FADE_OUT_STEP: f32 = 1.0 / FRAME_SAMPLES as f32; // over one frame
 
+/// Smallest device-queue margin [`RenderQueue`] goes down to (0.5 ms).
+pub const MIN_QUEUE_MARGIN: usize = SAMPLE_RATE as usize / 2000;
+/// Padding below the margin at an event that still counts as "the device
+/// took exactly one period" (0.1 ms; an engine may take a sample more or
+/// less now and then).
+pub const PULL_TOLERANCE: usize = SAMPLE_RATE as usize / 10_000;
+
 /// How many samples the render callback writes at a device event: enough to
-/// keep one period plus [`SAFETY`] queued in the device (shared mode), but
-/// never more than the device has room for. In exclusive mode the device
-/// always asks for exactly one period (`padding` 0, `room` = period).
-pub fn render_request(period: usize, padding: usize, room: usize) -> usize {
-    (period + SAFETY).saturating_sub(padding).min(room)
+/// keep one period plus a margin (at most [`SAFETY`]) queued in the device,
+/// but never more than the device has room for. In exclusive mode the
+/// device always asks for exactly one period (`padding` 0, `room` = period).
+///
+/// The margin protects against our render thread waking late while the
+/// device keeps playing. Whether it does anything depends on the device: a
+/// sound card that plays our buffer continuously eats into the margin by
+/// the wake-up lateness, but the Windows audio engine (shared mode) takes
+/// exactly one period per pass and signals us right after, so there the
+/// padding at every event is the margin itself, however late we wake, and
+/// the margin is pure delay (if we miss a whole pass, 2 ms would not save
+/// it either). So: watch the lowest padding at an event over 2 s. If
+/// nothing of the margin was ever eaten (within [`PULL_TOLERANCE`]), the
+/// device pulls in periods and the margin shrinks by 0.25 ms per 2 s down
+/// to [`MIN_QUEUE_MARGIN`]; as soon as anything is eaten the device plays
+/// continuously and the margin is [`SAFETY`] again, as before.
+pub struct RenderQueue {
+    margin: usize,
+    window_low: usize,
+    window_samples: usize,
+}
+
+impl Default for RenderQueue {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RenderQueue {
+    /// Adaptation window: 2 s of requested audio.
+    const WINDOW: usize = SAMPLE_RATE as usize * 2;
+    /// Largest decrease per window (0.25 ms).
+    const STEP_DOWN: usize = SAMPLE_RATE as usize / 4000;
+
+    pub fn new() -> Self {
+        RenderQueue {
+            margin: SAFETY,
+            window_low: usize::MAX,
+            window_samples: 0,
+        }
+    }
+
+    /// Current margin above one period, in samples.
+    pub fn margin(&self) -> usize {
+        self.margin
+    }
+
+    /// Samples to write now for a device that still holds `padding` and has
+    /// room for `room` more.
+    pub fn request(&mut self, period: usize, padding: usize, room: usize) -> usize {
+        let want = (period + self.margin).saturating_sub(padding).min(room);
+        if want == 0 {
+            return 0;
+        }
+        self.window_low = self.window_low.min(padding);
+        self.window_samples += want;
+        if self.window_samples >= Self::WINDOW {
+            let low = self.window_low;
+            self.window_low = usize::MAX;
+            self.window_samples = 0;
+            // Exclusive mode reports padding 0: the margin does not matter
+            // there (the device asks for exactly one period) and stays full.
+            let eaten = self.margin.saturating_sub(low);
+            self.margin = if low == 0 || eaten > PULL_TOLERANCE {
+                SAFETY
+            } else {
+                self.margin
+                    .saturating_sub(Self::STEP_DOWN)
+                    .max(MIN_QUEUE_MARGIN)
+            };
+        }
+        want
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -221,7 +296,7 @@ impl Playout {
     /// At the "crossing" moment a render event can arrive just before the
     /// sender's burst. That event still takes up to one render period plus
     /// whatever the device queue is short of (up to `SAFETY` with
-    /// [`render_request`]) from the buffer, so the trough must cover
+    /// [`RenderQueue`]) from the buffer, so the trough must cover
     /// `min(burst, period)`, that queue margin *and* a jitter reserve. With
     /// only one margin, precise timers (found on a quiet Windows PC) ran it
     /// dry. The queue margin is measured: an exclusive-mode device always
@@ -720,6 +795,44 @@ mod tests {
         assert_eq!(p.stats.underruns, 0);
         // Constant one-period requests for > 2 s: the margin is gone.
         assert_eq!(p.target(), JITTER_RESERVE + 144);
+    }
+
+    #[test]
+    fn render_queue_margin_follows_the_device() {
+        let period = 480;
+        // Windows engine: one period taken per pass, the event right after:
+        // the padding at an event is exactly the margin. Shrinks to the floor.
+        let mut q = RenderQueue::new();
+        let mut queued = 0usize;
+        for _ in 0..2000 {
+            queued = queued.saturating_sub(period);
+            queued += q.request(period, queued, 3 * period - queued);
+        }
+        assert_eq!(q.margin(), MIN_QUEUE_MARGIN);
+        // A sample more or less per pass still counts as pulling.
+        let mut q = RenderQueue::new();
+        let mut queued = 0usize;
+        for i in 0..2000 {
+            queued = queued.saturating_sub(period + i % 2);
+            queued += q.request(period, queued, 3 * period - queued);
+        }
+        assert_eq!(q.margin(), MIN_QUEUE_MARGIN);
+        // Continuously playing card, woken up 0.1-0.6 ms late: full margin.
+        let mut q = RenderQueue::new();
+        let mut queued = 0usize;
+        for i in 0..2000 {
+            let late = if i % 7 == 0 { 29 } else { 5 };
+            queued = queued.saturating_sub(period + late);
+            queued += q.request(period, queued, 3 * period - queued);
+            queued += late; // the next event comes `late` samples earlier again
+        }
+        assert_eq!(q.margin(), SAFETY);
+        // Ran dry: back to the full margin at once.
+        q.request(period, 0, 3 * period);
+        for _ in 0..300 {
+            q.request(period, 0, 3 * period);
+        }
+        assert_eq!(q.margin(), SAFETY);
     }
 
     #[test]

@@ -11,7 +11,7 @@
 //!            ─► framing into FRAME_MS frames (as the engine's capture callback)
 //!            ─► network (delay + jitter, FIFO)
 //!            ─► Playout (the real jitter buffer, controller and resampler)
-//!            ─► render queue policy ([`render_request`]) ─► device clock
+//!            ─► render queue policy ([`RenderQueue`]) ─► device clock
 //! ```
 //!
 //! The mic signal is a ramp (sample value = sample index mod 2^16), so every
@@ -21,7 +21,7 @@
 //! and the Windows audio engine's own buffer in shared mode (constants that
 //! add to every number here).
 
-use crate::playout::{render_request, Playout};
+use crate::playout::{Playout, RenderQueue};
 use crate::protocol::{Frame, FRAME_SAMPLES, SAMPLE_RATE};
 
 /// One direction of the audio path.
@@ -182,6 +182,7 @@ pub fn run(c: &ModelCfg) -> ModelReport {
     // --- receiver
     let mut p = Playout::new();
     p.set_render_period(c.render_period);
+    let mut queue = RenderQueue::new();
     let mut out = vec![0i16; c.render_period * 4];
     let mut written = 0u64; // samples handed to the device
     let mut ren_n = 0u64;
@@ -266,7 +267,7 @@ pub fn run(c: &ModelCfg) -> ModelReport {
             written = written.max(pulled);
             let padding = (written - pulled) as usize;
             let room = c.render_period * 3 - padding.min(c.render_period * 3);
-            k = render_request(c.render_period, padding, room);
+            k = queue.request(c.render_period, padding, room);
             p.render(&mut out[..k]);
         } else {
             if started && written < played {
@@ -275,7 +276,7 @@ pub fn run(c: &ModelCfg) -> ModelReport {
             written = written.max(played);
             let padding = (written - played) as usize;
             let room = c.render_period * 3 - padding.min(c.render_period * 3);
-            k = render_request(c.render_period, padding, room);
+            k = queue.request(c.render_period, padding, room);
             p.render(&mut out[..k]);
         }
         started |= p.stats.rendered > 0;

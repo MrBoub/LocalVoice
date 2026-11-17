@@ -36,7 +36,7 @@ use crate::crypto::{
 };
 use crate::gate::{self, Gate, RemoteLevel};
 use crate::link::{Action, Link, LinkConfig, LinkStatus};
-use crate::playout::{render_request, Playout};
+use crate::playout::{Playout, RenderQueue};
 use crate::protocol::{
     decode_audio_plain, encode_audio_plain, Beacon, Fingerprint, Frame, Header, PacketType,
     AUDIO_PLAIN_LEN, BEACON_PACKET_LEN, CONTROL_KEEPALIVE, CONTROL_PLAIN_LEN, FRAME_SAMPLES,
@@ -550,6 +550,7 @@ fn start_audio(
     let mut session = u64::MAX;
     let mut avg_fill = 0.0f32;
     let mut beep = Beep::default();
+    let mut queue = RenderQueue::new();
     let render_cb = Box::new(move |out: &mut [i16], padding: u32, period: u32| {
         let render_period = period as usize;
         while let Ok(p) = ring.pop() {
@@ -561,7 +562,7 @@ fn start_audio(
             playout.push(p.seq, p.remote_period as usize, &p.frame);
         }
         playout.set_render_period(render_period);
-        let want = render_request(render_period, padding as usize, out.len());
+        let want = queue.request(render_period, padding as usize, out.len());
         if want == 0 {
             return 0;
         }
