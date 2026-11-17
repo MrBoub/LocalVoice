@@ -216,7 +216,7 @@ pub struct GateStats {
 /// sub-window, i.e. over the last 5–5.6 s. A loud stretch therefore only
 /// raises the floor if it lasts more than 5 s *without a single quiet moment*,
 /// which speech never does.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 struct NoiseFloor {
     smoothed: f32,
     started: bool,
@@ -267,7 +267,7 @@ impl NoiseFloor {
 }
 
 /// Remote reference conditioning and bleed-ratio learning.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 struct Bleed {
     /// Remote power per frame (max of the levels set during that frame).
     ring: [f32; REF_HOLD_FRAMES],
@@ -383,6 +383,21 @@ pub struct Gate {
     /// Most recent remote level (power) and the max during the current frame.
     remote_now: f32,
     remote_frame_max: f32,
+
+    // --- round-trip measurement (spec-nightly.md D14) ---
+    /// Learning (noise floor, bleed ratio) paused.
+    frozen: bool,
+    /// Output = input (gain 1), the gate decision is ignored.
+    bypass: bool,
+}
+
+/// What the gate has learned (noise floor, bleed ratio, remote reference),
+/// for [`Gate::snapshot`] / [`Gate::restore`]. Fixed size: taking and
+/// restoring one never allocates, so it is safe on the capture thread.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GateState {
+    floor: NoiseFloor,
+    bleed: Bleed,
 }
 
 impl Gate {
@@ -417,6 +432,8 @@ impl Gate {
             bleed: Bleed::new(),
             remote_now: 0.0,
             remote_frame_max: 0.0,
+            frozen: false,
+            bypass: false,
         };
         g.update_thresholds();
         g
@@ -463,14 +480,62 @@ impl Gate {
         self.remote_now = p;
         self.remote_frame_max = self.remote_frame_max.max(p);
         // React to a rising reference at once rather than at the frame end.
-        if p > self.bleed.reference {
+        if p > self.bleed.reference && !self.frozen {
             self.bleed.reference = p;
             self.update_thresholds();
         }
     }
 
+    /// Copy of everything learned so far.
+    pub fn snapshot(&self) -> GateState {
+        GateState {
+            floor: self.floor.clone(),
+            bleed: self.bleed.clone(),
+        }
+    }
+
+    /// Puts back what was learned at [`snapshot`](Self::snapshot) time. The
+    /// per-sample state (envelope, gain) is kept, so the gain keeps ramping
+    /// smoothly from where it is.
+    pub fn restore(&mut self, state: &GateState) {
+        self.floor = state.floor.clone();
+        self.bleed = state.bleed.clone();
+        self.update_thresholds();
+    }
+
+    /// Pauses (`true`) or resumes learning the noise floor and bleed ratio.
+    /// The gate itself keeps working on what it learned before.
+    pub fn freeze(&mut self, frozen: bool) {
+        self.frozen = frozen;
+    }
+
+    pub fn is_frozen(&self) -> bool {
+        self.frozen
+    }
+
+    /// `true`: pass audio unchanged (gain 1) whatever the level, for the
+    /// round-trip measurement only. When the bypass ends the gain starts
+    /// at 1 and the normal hold/release takes over, so there is no click.
+    pub fn set_bypass(&mut self, on: bool) {
+        if self.bypass && !on {
+            self.gain = 1.0;
+        }
+        self.bypass = on;
+    }
+
+    pub fn is_bypassed(&self) -> bool {
+        self.bypass
+    }
+
     /// Gates `samples` in place.
     pub fn process(&mut self, samples: &mut [i16]) {
+        if self.bypass {
+            // Keep the envelope and level meter running; output untouched.
+            for s in samples.iter() {
+                self.step(*s as f32 / 32768.0);
+            }
+            return;
+        }
         for s in samples.iter_mut() {
             let g = self.step(*s as f32 / 32768.0);
             // |g| <= 1, so this cannot overflow.
@@ -571,8 +636,10 @@ impl Gate {
         self.frame_acc = 0.0;
         self.frame_n = 0;
         self.level = power;
-        self.floor.update(power);
-        self.bleed.update(power, self.remote_frame_max);
+        if !self.frozen {
+            self.floor.update(power);
+            self.bleed.update(power, self.remote_frame_max);
+        }
         self.remote_frame_max = self.remote_now;
         self.update_thresholds();
     }
@@ -1108,5 +1175,64 @@ mod tests {
         assert_eq!(g.sensitivity(), 0.5);
         assert_eq!(g.floor_db(), 0.0);
         assert!(!g.is_open());
+    }
+
+    /// Round-trip measurement (spec-nightly.md D14): with learning frozen and
+    /// the bypass on, a loud signal that is also played to us (the chirp in
+    /// the ear cup) passes untouched and teaches the gate nothing; afterwards
+    /// the learned state is exactly what it was.
+    #[test]
+    fn measurement_bypass_freezes_learning_and_restores() {
+        let (mut g, _, _) = duck_scenario(10.0);
+        let before = g.snapshot();
+        let (floor, ratio) = (g.floor_db(), g.bleed_ratio_db());
+        assert!(ratio > -25.0 && ratio < -5.0, "learned ratio {ratio}");
+
+        let saved = g.snapshot();
+        g.freeze(true);
+        g.set_bypass(true);
+        assert!(g.is_frozen() && g.is_bypassed());
+        // 6 s of a loud tone in the mic while the same tone is "played"
+        // at a similar level: exactly the pattern bleed learning feeds on.
+        let tone: Vec<f32> = (0..6 * SR).map(|i| 0.3 * (i as f32 * 0.07).sin()).collect();
+        let mut pcm: Vec<i16> = tone.iter().map(|x| (x * 32767.0) as i16).collect();
+        let orig = pcm.clone();
+        for chunk in pcm.chunks_mut(480) {
+            g.set_remote_level(0.25);
+            g.process(chunk);
+        }
+        assert_eq!(pcm, orig, "bypass must not touch the audio");
+        assert_eq!(g.snapshot(), before, "nothing learned while frozen");
+        assert_eq!((g.floor_db(), g.bleed_ratio_db()), (floor, ratio));
+        assert!(g.level_db() > -20.0, "level meter keeps running");
+
+        g.restore(&saved);
+        g.set_bypass(false);
+        g.freeze(false);
+        assert_eq!(g.snapshot(), saved);
+        // Closing after the bypass is a ramp, not a click.
+        let mut silence = vec![0i16; ms(300.0)];
+        let mut last = g.gain();
+        assert_eq!(last, 1.0);
+        for i in 0..silence.len() {
+            g.process(&mut silence[i..i + 1]);
+            assert!(last - g.gain() < 0.01, "gain step at {i}");
+            last = g.gain();
+        }
+        assert!(g.gain() <= CLOSED_GAIN + 1e-6, "closed again: {}", g.gain());
+        // Learning works again.
+        run(&mut g, &noise(80, 6 * SR, -45.0), None);
+        assert!(g.floor_db() > floor + 10.0);
+    }
+
+    #[test]
+    fn restore_undoes_learning_that_happened_anyway() {
+        let mut g = settled_gate();
+        let saved = g.snapshot();
+        run(&mut g, &noise(81, 7 * SR, -40.0), None);
+        assert_ne!(g.snapshot(), saved);
+        g.restore(&saved);
+        assert_eq!(g.snapshot(), saved);
+        assert!((g.floor_db() + 60.0).abs() < 3.0, "{}", g.floor_db());
     }
 }

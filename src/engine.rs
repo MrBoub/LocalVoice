@@ -34,7 +34,7 @@ use crate::crypto::{
     decode_handshake, fingerprint, HandshakeKind, Identity, Pairing, PublicKey, ReplayWindow,
     SessionHandshake, Transport, TAG_LEN,
 };
-use crate::gate::{self, Gate, RemoteLevel};
+use crate::gate::{self, Gate, GateState, RemoteLevel};
 use crate::link::{Action, Link, LinkConfig, LinkStatus};
 use crate::playout::{Playout, RenderQueue};
 use crate::protocol::{
@@ -42,6 +42,7 @@ use crate::protocol::{
     AUDIO_PLAIN_LEN, BEACON_PACKET_LEN, CONTROL_KEEPALIVE, CONTROL_MAGIC, CONTROL_PLAIN_LEN,
     FRAME_SAMPLES, HEADER_LEN, MAX_CONTROL_LEN, PORT, SAMPLE_RATE,
 };
+use crate::roundtrip::StreamClock;
 
 /// Largest datagram we ever send or accept.
 const MAX_PACKET: usize = HEADER_LEN + AUDIO_PLAIN_LEN + TAG_LEN;
@@ -208,7 +209,7 @@ struct Shared {
     sensitivity: AtomicU32,
     remote_level: RemoteLevel,
     gate_open: AtomicBool,
-    gate: Mutex<Gate>,
+    gate: Mutex<GateSlot>,
     /// Gate noise floor / mic level in dBFS, as f32 bits.
     gate_floor_db: AtomicU32,
     gate_level_db: AtomicU32,
@@ -218,6 +219,131 @@ struct Shared {
     control_in: Mutex<std::collections::VecDeque<Vec<u8>>>,
     /// Experiment toggles, applied when audio (re)starts.
     experiments: Mutex<crate::experiments::Experiments>,
+    /// Clock for measurement timestamps (seconds since engine start).
+    epoch: Instant,
+    /// Round trip, this PC measuring ("A"): the audio threads inject and
+    /// record while `measuring` is set. Each buffer is touched by one audio
+    /// thread (`try_lock`, never waits) and by the control thread only to
+    /// install or remove it.
+    measuring: AtomicBool,
+    measure_aborted: AtomicBool,
+    measure_tx: Mutex<Option<MeasureTx>>,
+    measure_rx: Mutex<Option<MeasureRx>>,
+    /// Progress, published by the render thread (samples recorded) and
+    /// the length to record.
+    measure_recorded: AtomicU64,
+    measure_len: AtomicU64,
+    /// Round trip, this PC being measured ("B"): gate bypass until this
+    /// moment (ns since `epoch`; 0 = off). Enforced by the capture thread
+    /// itself, so it ends on time whatever the other PC or the UI do.
+    remote_measure_until: AtomicU64,
+}
+
+/// The gate plus what it had learned before a remote measurement opened it.
+struct GateSlot {
+    gate: Gate,
+    saved: Option<GateState>,
+}
+
+impl GateSlot {
+    /// Applies the measurement state for this frame: on entering the bypass
+    /// it saves what the gate learned; on leaving it puts that back. Learning
+    /// is frozen while either measurement runs. Never allocates.
+    fn measurement(&mut self, bypass: bool, freeze: bool) {
+        if bypass && self.saved.is_none() {
+            self.saved = Some(self.gate.snapshot());
+            self.gate.set_bypass(true);
+        } else if !bypass {
+            if let Some(s) = self.saved.take() {
+                self.gate.restore(&s);
+                self.gate.set_bypass(false);
+            }
+        }
+        self.gate.freeze(bypass || freeze);
+    }
+}
+
+/// Longest gate bypass a remote measurement can get (spec: max 10 s).
+pub const MAX_REMOTE_MEASURE: Duration = Duration::from_secs(10);
+
+/// What the capture thread sends instead of the mic during a measurement.
+struct MeasureTx {
+    signal: Vec<i16>,
+    pos: usize,
+    /// Signal offsets whose send time is recorded (chirp starts), ascending.
+    marks: Vec<usize>,
+    next_mark: usize,
+    send_s: Vec<Option<f64>>,
+    send_counter: Vec<Option<u64>>,
+}
+
+impl MeasureTx {
+    /// Replaces `frame` (whose first sample has capture counter `first`)
+    /// with the next part of the signal; silence after its end.
+    fn inject(&mut self, frame: &mut Frame, first: u64, clock: &StreamClock) {
+        for (i, s) in frame.iter_mut().enumerate() {
+            if self.pos >= self.signal.len() {
+                *s = 0;
+                continue;
+            }
+            if self.marks.get(self.next_mark) == Some(&self.pos) {
+                let c = first + i as u64;
+                self.send_s[self.next_mark] = Some(clock.time_of(c as f64));
+                self.send_counter[self.next_mark] = Some(c);
+                self.next_mark += 1;
+            }
+            *s = self.signal[self.pos];
+            self.pos += 1;
+        }
+    }
+}
+
+/// Incoming audio recorded during a measurement, with time markers.
+struct MeasureRx {
+    samples: Vec<i16>,
+    written: usize,
+    /// (sample index, play time s), one per render callback.
+    markers: Vec<(f64, f64)>,
+    n_markers: usize,
+}
+
+impl MeasureRx {
+    fn record(&mut self, out: &[i16], play_s: f64) {
+        if self.written >= self.samples.len() {
+            return;
+        }
+        if self.n_markers < self.markers.len() {
+            self.markers[self.n_markers] = (self.written as f64, play_s);
+            self.n_markers += 1;
+        }
+        let n = out.len().min(self.samples.len() - self.written);
+        self.samples[self.written..self.written + n].copy_from_slice(&out[..n]);
+        self.written += n;
+    }
+}
+
+/// What a finished measurement on this PC captured (see `roundtrip.rs`).
+#[derive(Debug, Clone)]
+pub struct MeasureCapture {
+    /// Incoming audio (before volume), with its time base.
+    pub recv: Vec<i16>,
+    pub map: crate::roundtrip::TimeMap,
+    /// Send time of each mark (seconds, same clock as `map`).
+    pub send_s: Vec<Option<f64>>,
+    /// Capture sample counter of each mark (diagnostics / harness).
+    pub send_counter: Vec<Option<u64>>,
+}
+
+/// Progress of this PC's own measurement.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum MeasureStatus {
+    Idle,
+    /// Fraction done, 0..1.
+    Running(f32),
+    /// Everything sent and recorded: call [`Engine::measure_take`].
+    Finished,
+    /// Audio restarted during the measurement.
+    Aborted,
 }
 
 impl Shared {
@@ -330,7 +456,10 @@ impl Engine {
             sensitivity: AtomicU32::new(f32_bits(cfg.sensitivity)),
             remote_level: RemoteLevel::new(),
             gate_open: AtomicBool::new(false),
-            gate: Mutex::new(Gate::new(SAMPLE_RATE)),
+            gate: Mutex::new(GateSlot {
+                gate: Gate::new(SAMPLE_RATE),
+                saved: None,
+            }),
             gate_floor_db: AtomicU32::new(f32_bits(-90.0)),
             gate_level_db: AtomicU32::new(f32_bits(-90.0)),
             state: Mutex::new(EngineState {
@@ -347,6 +476,14 @@ impl Engine {
             stats: Stats::default(),
             control_in: Mutex::new(std::collections::VecDeque::new()),
             experiments: Mutex::new(experiments),
+            epoch: Instant::now(),
+            measuring: AtomicBool::new(false),
+            measure_aborted: AtomicBool::new(false),
+            measure_tx: Mutex::new(None),
+            measure_rx: Mutex::new(None),
+            measure_recorded: AtomicU64::new(0),
+            measure_len: AtomicU64::new(0),
+            remote_measure_until: AtomicU64::new(0),
         });
 
         let (cmd_tx, cmd_rx) = mpsc::channel();
@@ -387,6 +524,13 @@ impl Engine {
         if let Some(old) = slot.take() {
             old.stop();
         }
+        // Spec: an audio restart aborts a round-trip measurement, on both
+        // sides; the gate gets back what it had learned.
+        if self.shared.measuring.swap(false, Ordering::Relaxed) {
+            self.shared.measure_aborted.store(true, Ordering::Relaxed);
+            crate::logfile::line("Rondetijdmeting afgebroken: audio herstart");
+        }
+        self.end_remote_measure();
         let (producer, consumer) = rtrb::RingBuffer::<RxPacket>::new(256);
         let _ = self.cmd.send(Cmd::NewRing(producer));
         let io = start_audio(&self.shared, &self.socket, backend, consumer)?;
@@ -502,8 +646,125 @@ impl Engine {
         }
     }
 
+    fn now_ns(&self) -> u64 {
+        self.shared.epoch.elapsed().as_nanos() as u64
+    }
+
+    /// Starts measuring the round trip from this PC: from the next capture
+    /// frame on, `signal` replaces the mic in the outgoing audio (after the
+    /// gate, before encryption), and `record_len` samples of incoming audio
+    /// are recorded. `marks` are signal offsets whose send times are noted.
+    /// All buffers are allocated here, not in the audio threads.
+    pub fn measure_begin(&self, signal: Vec<i16>, marks: Vec<usize>, record_len: usize) {
+        self.measure_cancel();
+        let n = marks.len();
+        *self.shared.measure_tx.lock().unwrap() = Some(MeasureTx {
+            signal,
+            pos: 0,
+            marks,
+            next_mark: 0,
+            send_s: vec![None; n],
+            send_counter: vec![None; n],
+        });
+        *self.shared.measure_rx.lock().unwrap() = Some(MeasureRx {
+            samples: vec![0; record_len],
+            written: 0,
+            // One marker per render callback; 0.5 ms periods would still fit.
+            markers: vec![(0.0, 0.0); record_len / 24 + 16],
+            n_markers: 0,
+        });
+        self.shared.measure_recorded.store(0, Ordering::Relaxed);
+        self.shared
+            .measure_len
+            .store(record_len as u64, Ordering::Relaxed);
+        self.shared.measure_aborted.store(false, Ordering::Relaxed);
+        self.shared.measuring.store(true, Ordering::Release);
+    }
+
+    pub fn measure_status(&self) -> MeasureStatus {
+        let sh = &self.shared;
+        if sh.measure_aborted.load(Ordering::Relaxed) {
+            return MeasureStatus::Aborted;
+        }
+        if !sh.measuring.load(Ordering::Acquire) {
+            return MeasureStatus::Idle;
+        }
+        let rec = sh.measure_recorded.load(Ordering::Relaxed);
+        let len = sh.measure_len.load(Ordering::Relaxed).max(1);
+        if rec >= len {
+            MeasureStatus::Finished
+        } else {
+            MeasureStatus::Running(rec as f32 / len as f32)
+        }
+    }
+
+    /// Ends this PC's measurement and returns what was captured.
+    pub fn measure_take(&self) -> Option<MeasureCapture> {
+        let sh = &self.shared;
+        sh.measuring.store(false, Ordering::Release);
+        let tx = sh.measure_tx.lock().unwrap().take()?;
+        let rx = sh.measure_rx.lock().unwrap().take()?;
+        let mut samples = rx.samples;
+        samples.truncate(rx.written);
+        Some(MeasureCapture {
+            recv: samples,
+            map: crate::roundtrip::TimeMap::from_points(rx.markers[..rx.n_markers].to_vec()),
+            send_s: tx.send_s,
+            send_counter: tx.send_counter,
+        })
+    }
+
+    /// Stops this PC's measurement (if any) and drops its buffers.
+    pub fn measure_cancel(&self) {
+        let sh = &self.shared;
+        sh.measuring.store(false, Ordering::Release);
+        sh.measure_aborted.store(false, Ordering::Relaxed);
+        *sh.measure_tx.lock().unwrap() = None;
+        *sh.measure_rx.lock().unwrap() = None;
+    }
+
+    /// The other PC measures: pass our mic ungated (and freeze the gate's
+    /// learning) for at most `max` (capped at [`MAX_REMOTE_MEASURE`]). Ends
+    /// by itself at that time, on [`end_remote_measure`](Self::end_remote_measure),
+    /// on link loss / a new session, an audio restart and engine stop.
+    pub fn begin_remote_measure(&self, max: Duration) {
+        let until = self.now_ns() + max.min(MAX_REMOTE_MEASURE).as_nanos() as u64;
+        self.shared
+            .remote_measure_until
+            .store(until.max(1), Ordering::Relaxed);
+    }
+
+    /// Ends the remote measurement now and restores the gate.
+    pub fn end_remote_measure(&self) {
+        self.shared.remote_measure_until.store(0, Ordering::Relaxed);
+        // The capture thread restores on its next frame; do it here too in
+        // case it is not running (device gone).
+        let mut slot = self.shared.gate.lock().unwrap_or_else(|e| e.into_inner());
+        let freeze = self.shared.measuring.load(Ordering::Relaxed);
+        slot.measurement(false, freeze);
+    }
+
+    /// True while the other PC's measurement keeps our gate open.
+    pub fn remote_measure_active(&self) -> bool {
+        let until = self.shared.remote_measure_until.load(Ordering::Relaxed);
+        until != 0 && self.now_ns() < until
+    }
+
+    /// Whether the gate is bypassed right now (diagnostics, tests).
+    pub fn gate_bypassed(&self) -> bool {
+        let slot = self.shared.gate.lock().unwrap_or_else(|e| e.into_inner());
+        slot.gate.is_bypassed()
+    }
+
+    /// What the gate has learned (diagnostics, tests).
+    pub fn gate_snapshot(&self) -> GateState {
+        let slot = self.shared.gate.lock().unwrap_or_else(|e| e.into_inner());
+        slot.gate.snapshot()
+    }
+
     pub fn stop(mut self) {
         self.shared.stop.store(true, Ordering::Relaxed);
+        self.shared.remote_measure_until.store(0, Ordering::Relaxed);
         if let Some(io) = self.audio.lock().unwrap().take() {
             io.stop();
         }
@@ -533,12 +794,25 @@ fn start_audio(
     let mut filled = 0usize;
     let mut plain = [0u8; AUDIO_PLAIN_LEN];
     let mut packet = [0u8; MAX_PACKET];
+    // Round-trip timestamps: capture sample counter -> time (see roundtrip.rs).
+    let mut clock = StreamClock::default();
+    let mut counter = 0u64;
     let capture_cb = Box::new(move |mut mono: &[i16], period: u32| {
         let period = period.min(u16::MAX as u32) as u16;
+        let now = sh.epoch.elapsed();
+        // The last sample of this buffer was taken just now.
+        clock.update(
+            now.as_secs_f64(),
+            (counter + mono.len() as u64) as f64 - 1.0,
+        );
+        let until = sh.remote_measure_until.load(Ordering::Relaxed);
+        let bypass = until != 0 && (now.as_nanos() as u64) < until;
+        let measuring = sh.measuring.load(Ordering::Acquire);
         while !mono.is_empty() {
             let n = (FRAME_SAMPLES - filled).min(mono.len());
             frame[filled..filled + n].copy_from_slice(&mono[..n]);
             filled += n;
+            counter += n as u64;
             mono = &mono[n..];
             if filled < FRAME_SAMPLES {
                 continue;
@@ -546,8 +820,11 @@ fn start_audio(
             filled = 0;
             // The gate lives in `Shared` so what it learned (noise floor,
             // bleed ratio) survives audio restarts. Only this thread locks it
-            // (the previous capture thread has stopped), so it never waits.
-            let mut gate = sh.gate.lock().unwrap_or_else(|e| e.into_inner());
+            // (the previous capture thread has stopped; the control thread
+            // only when a measurement ends), so it practically never waits.
+            let mut slot = sh.gate.lock().unwrap_or_else(|e| e.into_inner());
+            slot.measurement(bypass, measuring);
+            let gate = &mut slot.gate;
             gate.set_sensitivity(f32::from_bits(sh.sensitivity.load(Ordering::Relaxed)));
             gate.set_remote_level(sh.remote_level.load());
             gate.process(&mut frame);
@@ -556,8 +833,18 @@ fn start_audio(
                 .store(f32_bits(gate.floor_db()), Ordering::Relaxed);
             sh.gate_level_db
                 .store(f32_bits(gate.level_db()), Ordering::Relaxed);
+            drop(slot);
             if sh.muted.load(Ordering::Relaxed) {
                 frame.fill(0);
+            }
+            if measuring {
+                // Never waits: if the control thread holds it (install or
+                // removal), this frame simply carries the mic.
+                if let Ok(mut g) = sh.measure_tx.try_lock() {
+                    if let Some(tx) = g.as_mut() {
+                        tx.inject(&mut frame, counter - FRAME_SAMPLES as u64, &clock);
+                    }
+                }
             }
             let Some(active) = cache.get(&sh) else {
                 continue;
@@ -591,8 +878,13 @@ fn start_audio(
     let mut avg_fill = 0.0f32;
     let mut beep = Beep::default();
     let mut queue = RenderQueue::new();
+    let mut clock = StreamClock::default();
+    let mut counter = 0u64;
     let render_cb = Box::new(move |out: &mut [i16], padding: u32, period: u32| {
         let render_period = period as usize;
+        // Exclusive mode: padding 0 and a buffer of exactly one period,
+        // which the device starts playing one period from now.
+        let exclusive = padding == 0 && out.len() == render_period;
         while let Ok(p) = ring.pop() {
             if p.session != session {
                 // New session: sequence numbers restart, start a fresh buffer.
@@ -609,6 +901,20 @@ fn start_audio(
         }
         let out = &mut out[..want];
         playout.render(out);
+        // Round trip: when will out[0] be heard? Record it (before volume).
+        let ahead = padding as usize + if exclusive { render_period } else { 0 };
+        let play_s = sh.epoch.elapsed().as_secs_f64() + ahead as f64 / SAMPLE_RATE as f64;
+        clock.update(play_s, counter as f64);
+        if sh.measuring.load(Ordering::Acquire) {
+            if let Ok(mut g) = sh.measure_rx.try_lock() {
+                if let Some(rx) = g.as_mut() {
+                    rx.record(out, clock.time_of(counter as f64));
+                    sh.measure_recorded
+                        .store(rx.written as u64, Ordering::Relaxed);
+                }
+            }
+        }
+        counter += want as u64;
         let vol = f32::from_bits(sh.volume.load(Ordering::Relaxed));
         if (vol - 1.0).abs() > 1e-3 {
             for s in out.iter_mut() {
@@ -912,11 +1218,15 @@ impl NetThread {
         self.peer_addr = None;
         self.shared.set_active(None);
         self.shared.remote_level.store(0.0);
+        // Link lost: a remote measurement ends with it (capture restores).
+        self.shared.remote_measure_until.store(0, Ordering::Relaxed);
     }
 
     fn activate(&mut self, transport: Transport, addr: SocketAddr) {
         let t = Arc::new(transport);
         self.transport = Some(t.clone());
+        // New session: whatever the old one asked for is over.
+        self.shared.remote_measure_until.store(0, Ordering::Relaxed);
         self.replay = ReplayWindow::new();
         self.session_id += 1;
         self.shared.stats.sessions.fetch_add(1, Ordering::Relaxed);
@@ -1214,5 +1524,98 @@ impl NetThread {
                 });
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tone(n: usize, amp: f32) -> Vec<i16> {
+        (0..n)
+            .map(|i| (amp * 32767.0 * (i as f32 * 0.05).sin()) as i16)
+            .collect()
+    }
+
+    /// The capture thread's per-frame logic for a remote measurement: the
+    /// gate state after the bypass equals the snapshot taken when it began.
+    #[test]
+    fn remote_measurement_restores_gate_snapshot() {
+        let mut slot = GateSlot {
+            gate: Gate::new(SAMPLE_RATE),
+            saved: None,
+        };
+        // Learn something first: quiet room, then the partner talking.
+        let mut quiet = vec![3i16; 48_000 * 6];
+        for (i, s) in quiet.iter_mut().enumerate() {
+            *s = ((i * 7919) % 41) as i16 - 20;
+        }
+        for c in quiet.chunks_mut(FRAME_SAMPLES) {
+            slot.measurement(false, false);
+            slot.gate.process(c);
+        }
+        let before = slot.gate.snapshot();
+
+        let mut loud = tone(48_000 * 7, 0.4);
+        let orig = loud.clone();
+        for c in loud.chunks_mut(FRAME_SAMPLES) {
+            slot.measurement(true, false);
+            slot.gate.set_remote_level(0.3);
+            slot.gate.process(c);
+        }
+        assert_eq!(loud, orig, "bypassed gate must pass the chirps untouched");
+        assert!(slot.gate.is_frozen() && slot.gate.is_bypassed());
+        assert_eq!(slot.saved.as_ref(), Some(&before));
+
+        slot.measurement(false, false);
+        assert_eq!(slot.gate.snapshot(), before);
+        assert!(slot.saved.is_none() && !slot.gate.is_bypassed() && !slot.gate.is_frozen());
+
+        // Own measurement (A side): frozen, not bypassed, nothing saved.
+        slot.measurement(false, true);
+        assert!(slot.gate.is_frozen() && !slot.gate.is_bypassed() && slot.saved.is_none());
+    }
+
+    #[test]
+    fn measure_tx_injects_and_timestamps_marks() {
+        let mut clock = StreamClock::default();
+        clock.update(1.0, 0.0);
+        let mut tx = MeasureTx {
+            signal: (1..=100).collect(),
+            pos: 0,
+            marks: vec![0, 50],
+            next_mark: 0,
+            send_s: vec![None; 2],
+            send_counter: vec![None; 2],
+        };
+        let mut sent = Vec::new();
+        for k in 0..3u64 {
+            let mut f: Frame = [7; FRAME_SAMPLES];
+            tx.inject(&mut f, 480 + k * FRAME_SAMPLES as u64, &clock);
+            sent.extend_from_slice(&f);
+        }
+        assert_eq!(&sent[..100], &(1..=100).collect::<Vec<i16>>()[..]);
+        assert!(sent[100..].iter().all(|s| *s == 0));
+        assert_eq!(tx.send_counter, vec![Some(480), Some(530)]);
+        let t = tx.send_s[1].unwrap();
+        assert!((t - (1.0 + 530.0 / 48_000.0)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn measure_rx_records_with_markers_and_stops_when_full() {
+        let mut rx = MeasureRx {
+            samples: vec![0; 1000],
+            written: 0,
+            markers: vec![(0.0, 0.0); 3],
+            n_markers: 0,
+        };
+        rx.record(&[1; 480], 2.0);
+        rx.record(&[2; 480], 2.01);
+        rx.record(&[3; 480], 2.02);
+        rx.record(&[4; 480], 2.03);
+        assert_eq!(rx.written, 1000);
+        assert_eq!(rx.n_markers, 3);
+        assert_eq!(rx.markers[2], (960.0, 2.02));
+        assert_eq!(rx.samples[999], 3);
     }
 }

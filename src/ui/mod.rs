@@ -468,6 +468,9 @@ impl Shell {
         if let Some((n, _)) = &self.notice {
             warnings.push(n.clone());
         }
+        if self.snapshot.measuring_here {
+            warnings.push(ui_model::MEASURING_HERE.into());
+        }
         let pairing = match &self.snapshot.pairing {
             PairingState::Waiting { seconds_left } => {
                 Some(format!("Koppelen… nog {seconds_left} s"))

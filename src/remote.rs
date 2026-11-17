@@ -46,6 +46,12 @@ pub struct RemoteState {
     pub capture_device: Option<String>,
     pub render_device: Option<String>,
     pub stats: RemoteStats,
+    /// `Experiments::summary()` of that PC (absent from older versions).
+    #[serde(default)]
+    pub experiments: String,
+    /// That PC is being measured right now ("Meting bezig").
+    #[serde(default)]
+    pub measuring: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -82,11 +88,36 @@ pub enum RemoteSet {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum RemoteMsg {
-    State { state: RemoteState },
-    Devices { devices: RemoteDevices },
-    Set { change: RemoteSet },
+    State {
+        state: RemoteState,
+    },
+    Devices {
+        devices: RemoteDevices,
+    },
+    Set {
+        change: RemoteSet,
+    },
     RequestDevices,
+    /// "Rondetijd meten" (spec-nightly.md): the sender wants to measure the
+    /// round trip. The receiver opens its gate for at most `duration_ms`
+    /// (capped at 10 s) if its "Andere pc mag mijn instellingen wijzigen"
+    /// box is ticked, and answers with [`RemoteMsg::MeasureReply`].
+    MeasureStart {
+        id: u32,
+        duration_ms: u32,
+    },
+    MeasureReply {
+        id: u32,
+        accepted: bool,
+    },
+    /// Measurement over (or cancelled): close the gate again.
+    MeasureStop {
+        id: u32,
+    },
 }
+
+/// Longest gate opening a [`RemoteMsg::MeasureStart`] can ask for.
+pub const MAX_MEASURE_MS: u32 = 10_000;
 
 fn short(name: &str) -> String {
     name.chars().take(MAX_NAME).collect()
@@ -145,6 +176,9 @@ pub fn decode(body: &[u8]) -> Option<RemoteMsg> {
             _ => {}
         }
     }
+    if let RemoteMsg::MeasureStart { duration_ms, .. } = &mut msg {
+        *duration_ms = (*duration_ms).min(MAX_MEASURE_MS);
+    }
     Some(msg)
 }
 
@@ -181,6 +215,8 @@ mod tests {
                     mic_db: -40.0,
                     ..Default::default()
                 },
+                experiments: "fase_jitter=aan".into(),
+                measuring: true,
             },
         });
         roundtrip(RemoteMsg::Devices {
@@ -205,6 +241,41 @@ mod tests {
             change: RemoteSet::LowLatency { on: false },
         });
         roundtrip(RemoteMsg::RequestDevices);
+        roundtrip(RemoteMsg::MeasureStart {
+            id: 7,
+            duration_ms: 6500,
+        });
+        roundtrip(RemoteMsg::MeasureReply {
+            id: 7,
+            accepted: false,
+        });
+        roundtrip(RemoteMsg::MeasureStop { id: 7 });
+    }
+
+    #[test]
+    fn measure_duration_is_capped_and_old_state_still_parses() {
+        let m = decode(b"type = \"measure_start\"\nid = 1\nduration_ms = 3600000\n").unwrap();
+        assert_eq!(
+            m,
+            RemoteMsg::MeasureStart {
+                id: 1,
+                duration_ms: MAX_MEASURE_MS
+            }
+        );
+        // A state message from a build without `experiments`/`measuring`.
+        let mut old = toml::to_string(&RemoteMsg::State {
+            state: RemoteState::default(),
+        })
+        .unwrap();
+        old = old
+            .lines()
+            .filter(|l| !l.starts_with("experiments") && !l.starts_with("measuring"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(matches!(
+            decode(old.as_bytes()),
+            Some(RemoteMsg::State { .. })
+        ));
     }
 
     #[test]

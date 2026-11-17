@@ -231,6 +231,56 @@ pub struct UiSnapshot {
     pub firewall_suspected: bool,
     /// Settings, devices and live numbers of the other PC (while connected).
     pub remote: Option<RemoteView>,
+    /// "Rondetijd meten" started on this PC.
+    pub round_trip: RoundTripView,
+    /// The other PC is measuring and our mic is ungated: "Meting bezig".
+    pub measuring_here: bool,
+}
+
+/// Dutch text shown on the measured PC while its gate is open.
+pub const MEASURING_HERE: &str =
+    "Meting bezig: de andere pc meet de rondetijd (microfoon max. 10 s open)";
+
+/// State of a round-trip measurement started on this PC.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub enum RoundTripView {
+    #[default]
+    Idle,
+    /// Waiting for the other PC to agree.
+    Waiting,
+    /// Chirps playing, 0..1 done.
+    Running(f32),
+    Done {
+        /// "Rondetijd 87.3 ms (spreiding 0.4 ms, 5/5 chirps, ...)"
+        line: String,
+        /// Advice when unreliable.
+        tip: Option<String>,
+        /// Full text for "Statistieken kopiëren" (result, per chirp,
+        /// experiments of both PCs).
+        report: String,
+    },
+    /// Dutch reason, e.g. "Andere pc staat dit niet toe".
+    Failed(String),
+}
+
+impl RoundTripView {
+    pub fn busy(&self) -> bool {
+        matches!(self, RoundTripView::Waiting | RoundTripView::Running(_))
+    }
+
+    /// One line for the window.
+    pub fn status_text(&self) -> Option<String> {
+        match self {
+            RoundTripView::Idle => None,
+            RoundTripView::Waiting => Some("Wachten op de andere pc...".into()),
+            RoundTripView::Running(f) => Some(format!(
+                "Meten... {:.0} % (5 piepjes in de headset van de ander)",
+                f * 100.0
+            )),
+            RoundTripView::Done { line, .. } => Some(line.clone()),
+            RoundTripView::Failed(why) => Some(format!("Meting mislukt: {why}")),
+        }
+    }
 }
 
 /// What we know about the other PC (M9).
@@ -251,6 +301,8 @@ impl Default for UiSnapshot {
             pairing: PairingState::Idle,
             firewall_suspected: false,
             remote: None,
+            round_trip: RoundTripView::Idle,
+            measuring_here: false,
         }
     }
 }
@@ -317,6 +369,8 @@ pub enum UiCommand {
     Remote(crate::remote::RemoteSet),
     /// Experiment toggles changed (local only; reopens audio).
     SetExperiments(crate::experiments::Experiments),
+    /// "Rondetijd meten": measure the round trip via the other PC.
+    MeasureRoundTrip,
 }
 
 /// What the UI needs from the engine. Implemented by [`EngineLink`] (the
@@ -675,7 +729,10 @@ impl MockSim {
                 self.total_t = 0.0;
             }
             UiCommand::Quit => self.quit = true,
-            UiCommand::SetAllowRemote(_) | UiCommand::Remote(_) | UiCommand::SetExperiments(_) => {}
+            UiCommand::SetAllowRemote(_)
+            | UiCommand::Remote(_)
+            | UiCommand::SetExperiments(_)
+            | UiCommand::MeasureRoundTrip => {}
         }
     }
 
@@ -1077,5 +1134,23 @@ mod tests {
                 UiCommand::Quit
             ]
         );
+    }
+
+    #[test]
+    fn round_trip_view_texts() {
+        assert!(RoundTripView::Idle.status_text().is_none());
+        assert!(RoundTripView::Waiting.busy());
+        assert!(RoundTripView::Running(0.5).busy());
+        assert!(RoundTripView::Running(0.5)
+            .status_text()
+            .unwrap()
+            .contains("50 %"));
+        let f = RoundTripView::Failed("Andere pc staat dit niet toe".into());
+        assert!(!f.busy());
+        assert_eq!(
+            f.status_text().unwrap(),
+            "Meting mislukt: Andere pc staat dit niet toe"
+        );
+        assert_eq!(UiSnapshot::default().round_trip, RoundTripView::Idle);
     }
 }

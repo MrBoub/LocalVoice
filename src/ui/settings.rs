@@ -4,7 +4,8 @@
 use super::Shell;
 use crate::config::{Config, Hotkey, SENSITIVITY_DB_SPAN, VOLUME_MAX};
 use crate::ui_model::{
-    circle_rgba, status_line, tray_colour, AudioDevice, PairingState, TrayColour, UiCommand,
+    circle_rgba, status_line, tray_colour, AudioDevice, PairingState, RoundTripView, TrayColour,
+    UiCommand, MEASURING_HERE,
 };
 use eframe::egui::{self, Color32, RichText};
 use std::cell::RefCell;
@@ -120,6 +121,9 @@ fn draw(sh: &mut Shell, ui: &mut egui::Ui) {
     });
     if let Some((notice, _)) = &sh.notice {
         ui.colored_label(WARN, format!("Let op: {notice}"));
+    }
+    if sh.snapshot.measuring_here {
+        ui.colored_label(WARN, MEASURING_HERE);
     }
     if let Some(e) = sh.hotkey_error() {
         ui.colored_label(
@@ -389,6 +393,8 @@ fn remote_section(sh: &mut Shell, ui: &mut egui::Ui, remote: &crate::ui_model::R
                         ui.end_row();
                     });
             });
+            ui.add_space(6.0);
+            round_trip_group(sh, ui, st.allow_remote);
             let s = &st.stats;
             ui.add_space(4.0);
             egui::Grid::new("remote-stats")
@@ -427,6 +433,52 @@ fn remote_section(sh: &mut Shell, ui: &mut egui::Ui, remote: &crate::ui_model::R
         });
 }
 
+/// "Rondetijd meten" (spec-nightly.md): button, instruction, progress, result.
+fn round_trip_group(sh: &mut Shell, ui: &mut egui::Ui, allowed: bool) {
+    ui.group(|ui| {
+        ui.set_width(ui.available_width());
+        ui.strong("Rondetijd meten");
+        ui.label(
+            "Laat de andere persoon de microfoon van de headset tegen de eigen oorschelp \
+             houden. Daarna klinken 5 piepjes in die headset (ongeveer 5 seconden).",
+        );
+        let view = sh.snapshot.round_trip.clone();
+        let r = ui
+            .add_enabled(
+                allowed && !view.busy(),
+                egui::Button::new("Rondetijd meten"),
+            )
+            .on_hover_text(
+                "Meet de echte vertraging heen en terug, inclusief beide headsets. \
+                 Vergelijk zo de experimenten.",
+            )
+            .on_disabled_hover_text(if allowed {
+                "Meting loopt."
+            } else {
+                "Andere pc staat dit niet toe (vinkje 'Op afstand' op die pc)."
+            });
+        if r.clicked() {
+            sh.send(UiCommand::MeasureRoundTrip);
+        }
+        if let Some(text) = view.status_text() {
+            match &view {
+                RoundTripView::Failed(_) => {
+                    ui.colored_label(WARN, text);
+                }
+                RoundTripView::Done { tip, .. } => {
+                    ui.label(RichText::new(text).strong());
+                    if let Some(tip) = tip {
+                        ui.colored_label(WARN, tip);
+                    }
+                }
+                _ => {
+                    ui.label(text);
+                }
+            }
+        }
+    });
+}
+
 /// Plain-text copy of the statistics panel plus the settings that matter.
 fn stats_text(sh: &Shell) -> String {
     let device = |id: &Option<String>, list: &[AudioDevice]| match id {
@@ -451,6 +503,10 @@ fn stats_text(sh: &Shell) -> String {
         out.push_str(&format!("{label}: {value}\n"));
     }
     out.push_str(&format!("Experimenten: {}\n", c.experiments.summary()));
+    if let RoundTripView::Done { report, .. } = &sh.snapshot.round_trip {
+        out.push_str(report);
+        out.push('\n');
+    }
     out
 }
 

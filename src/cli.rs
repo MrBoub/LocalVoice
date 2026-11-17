@@ -81,6 +81,22 @@ fn selftest(long: bool) {
             }
         }
     }
+    // "Rondetijd meten" through the simulated chain (incl. B's ear cup).
+    for s in harness::round_trip_scenarios()
+        .into_iter()
+        .filter(|s| s.name.contains(&only))
+    {
+        match harness::run_round_trip(&s) {
+            Ok(r) => {
+                r.print();
+                failed += usize::from(!r.passed());
+            }
+            Err(e) => {
+                println!("── rondetijd: {} : FOUT ({e})", s.name);
+                failed += 1;
+            }
+        }
+    }
     if failed > 0 {
         println!("\n{failed} scenario('s) gefaald");
         std::process::exit(1);

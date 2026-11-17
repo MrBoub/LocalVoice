@@ -15,10 +15,12 @@ pub mod jitter;
 pub mod latency_model;
 pub mod link;
 pub mod logfile;
+pub mod measure;
 pub mod platform;
 pub mod playout;
 pub mod protocol;
 pub mod remote;
+pub mod roundtrip;
 #[cfg(windows)]
 pub mod ui;
 pub mod ui_model;
