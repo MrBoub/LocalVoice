@@ -2,7 +2,7 @@
 name = "localvoice"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.80"
+rust-version = "1.95" # eframe 0.37 needs 1.95
 description = "Near-zero-latency LAN voice between two Windows PCs"
 license = "MIT"
 publish = false
@@ -13,6 +13,8 @@ path = "src/main.rs"
 
 [dependencies]
 rtrb = "0.4"
+serde = { version = "1.0.229", features = ["derive"] }
+toml = { version = "1.1.8", default-features = false, features = ["parse", "display", "serde"] }
 
 [target.'cfg(windows)'.dependencies.windows]
 version = "0.62"
@@ -29,7 +31,14 @@ features = [
     "Win32_System_Variant",
     "Win32_UI_Shell_PropertiesSystem",
     "Win32_Devices_FunctionDiscovery",
+    "Win32_UI_WindowsAndMessaging",
 ]
+
+# M5 UI shell (tray, hotkey, settings window). Windows-only.
+[target.'cfg(windows)'.dependencies]
+tray-icon = { version = "0.26.1", default-features = false }
+global-hotkey = "0.9.0"
+eframe = { version = "0.37.0", default-features = false, features = ["glow", "default_fonts"] }
 
 # The 3-hour drift simulations need optimised code to run in seconds.
 [profile.test]
