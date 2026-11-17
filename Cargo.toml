@@ -1,0 +1,18 @@
+[package]
+name = "localvoice"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+description = "Near-zero-latency LAN voice between two Windows PCs"
+license = "MIT"
+publish = false
+
+[[bin]]
+name = "LocalVoice"
+path = "src/main.rs"
+
+[dependencies]
+
+[profile.release]
+lto = true
+codegen-units = 1

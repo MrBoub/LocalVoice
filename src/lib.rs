@@ -1,0 +1,4 @@
+//! LocalVoice — near-zero-latency LAN voice between two Windows PCs.
+//! See `spec-localvoice.md` for the design.
+
+pub mod protocol;
