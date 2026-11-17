@@ -1,0 +1,160 @@
+{
+  "specName": "nightly",
+  "timestamp": "2026-11-17",
+  "status": "complete",
+  "qaLog": [
+    {
+      "area": "Problem",
+      "question": "Prioriteit nachtrun",
+      "answer": "Latency omlaag"
+    },
+    {
+      "area": "Scope",
+      "question": "Vrijheid",
+      "answer": "Alles achter schakelaar"
+    },
+    {
+      "area": "Scope",
+      "question": "Libraries",
+      "answer": "Ja, met regels"
+    },
+    {
+      "area": "Levering",
+      "question": "Branch",
+      "answer": "Nacht-branch, gebruiker merget"
+    },
+    {
+      "area": "Levering",
+      "question": "Mergen",
+      "answer": "Agent maakt draft-PR"
+    },
+    {
+      "area": "Kwaliteit",
+      "question": "Lat vs tik",
+      "answer": "Elke verbetering"
+    },
+    {
+      "area": "Hardware",
+      "question": "Meten",
+      "answer": "Rondetijdknop bouwen"
+    },
+    {
+      "area": "Planning",
+      "question": "Frequentie",
+      "answer": "Eén nacht"
+    },
+    {
+      "area": "Rapportage",
+      "question": "Vorm",
+      "answer": "Push, visuele pagina, testprotocol"
+    },
+    {
+      "area": "Risico",
+      "question": "Bugs",
+      "answer": "Fixen op nacht-branch"
+    },
+    {
+      "area": "Red Team",
+      "question": "Privacy meting",
+      "answer": "Vinkje + 10 s"
+    },
+    {
+      "area": "Red Team",
+      "question": "Afbreken",
+      "answer": "Tussentijds + controletaak"
+    },
+    {
+      "area": "Red Team",
+      "question": "Bewijs",
+      "answer": "Model bewijst, harnas bewaakt"
+    },
+    {
+      "area": "Red Team",
+      "question": "Meting integriteit",
+      "answer": "Bevriezen + terugzetten"
+    },
+    {
+      "area": "Red Team",
+      "question": "PR-indeling",
+      "answer": "Eén PR"
+    },
+    {
+      "area": "Red Team",
+      "question": "Compat",
+      "answer": "Altijd samen updaten; bump mag"
+    },
+    {
+      "area": "Red Team",
+      "question": "Nova 5",
+      "answer": "Volledig erop inzetten"
+    },
+    {
+      "area": "Red Team",
+      "question": "Meetkwaliteit",
+      "answer": "5 chirps + spreiding"
+    }
+  ],
+  "coverageMap": {
+    "Problem": "done",
+    "Scope": "done",
+    "Levering": "done",
+    "Kwaliteitspoorten": "done",
+    "Hardware-validatie": "done",
+    "Planning": "done",
+    "Rapportage": "done",
+    "Risico's": "done"
+  },
+  "capturedAtCommit": "5f5c964",
+  "baseline": {
+    "derivedFrom": "session knowledge",
+    "capturedAtCommit": "5f5c964",
+    "claims": []
+  },
+  "driftLedger": [],
+  "previewUrl": null,
+  "sourceIssue": null,
+  "feedbackRounds": [],
+  "redTeamStatus": "completed",
+  "redTeamFindings": [
+    {
+      "title": "Remote gate bypass",
+      "severity": "critical",
+      "resolution": "D11"
+    },
+    {
+      "title": "Mid-run death",
+      "severity": "major",
+      "resolution": "D12"
+    },
+    {
+      "title": "Harness noise floor",
+      "severity": "major",
+      "resolution": "D13"
+    },
+    {
+      "title": "Chirp poisons gate",
+      "severity": "major",
+      "resolution": "D14"
+    },
+    {
+      "title": "Fixes+experiments one PR",
+      "severity": "major",
+      "resolution": "D15"
+    },
+    {
+      "title": "Mixed versions",
+      "severity": "major",
+      "resolution": "D16/D9"
+    },
+    {
+      "title": "Nova 5 untestable",
+      "severity": "major",
+      "resolution": "D17"
+    },
+    {
+      "title": "Chirp processing",
+      "severity": "minor",
+      "resolution": "D18"
+    }
+  ]
+}
