@@ -43,6 +43,7 @@ Het artifact bevat twee bestanden uit dezelfde code:
 | `.\LocalVoiceCli.exe --console` | De echte engine zonder venster, statistieken in de terminal |
 | `.\LocalVoiceCli.exe --console --pair` | ... en meteen koppelen (op beide pc's binnen 60 s starten) |
 | `.\LocalVoiceCli.exe --loopback` | Microfoon → eigen headset (latency van je eigen hardware) |
+| `.\LocalVoiceCli.exe --model` | Latency-model in gesimuleerde tijd (onderzoek, zie [`docs/latency-research.md`](docs/latency-research.md)) |
 
 **Logbestand:** `%APPDATA%\LocalVoice\localvoice.log` (max 1 MB, daarna `localvoice.log.1`). Bevat start, gekozen apparaten, verbindingen, meldingen, elke tik/underrun/verlies met tijdstip, en elke minuut de statistieken. In het instellingenvenster: **Statistieken → Logmap openen** en **Statistieken kopiëren**.
 
