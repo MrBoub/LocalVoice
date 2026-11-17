@@ -10,12 +10,16 @@ pub enum SampleFormat {
     I16,
     /// 32-bit integer container (also used for 24-bit-in-32).
     I32,
+    /// Packed 24-bit integer (3-byte container), the native format of many
+    /// USB audio devices in exclusive mode.
+    I24,
 }
 
 impl SampleFormat {
     pub const fn bytes(self) -> usize {
         match self {
             SampleFormat::I16 => 2,
+            SampleFormat::I24 => 3,
             SampleFormat::F32 | SampleFormat::I32 => 4,
         }
     }
@@ -46,6 +50,7 @@ fn read_sample(bytes: &[u8], fmt: SampleFormat) -> i32 {
     match fmt {
         SampleFormat::I16 => i16::from_le_bytes([bytes[0], bytes[1]]) as i32,
         SampleFormat::I32 => i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) >> 16,
+        SampleFormat::I24 => i32::from_le_bytes([0, bytes[0], bytes[1], bytes[2]]) >> 16,
         SampleFormat::F32 => {
             f32_to_i16(f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])) as i32
         }
@@ -81,6 +86,7 @@ pub fn mono_to_device(src: &[i16], fmt: &DeviceFormat, dst: &mut [u8]) -> usize 
             match fmt.sample {
                 SampleFormat::I16 => out.copy_from_slice(&s.to_le_bytes()),
                 SampleFormat::I32 => out.copy_from_slice(&((s as i32) << 16).to_le_bytes()),
+                SampleFormat::I24 => out.copy_from_slice(&((s as i32) << 8).to_le_bytes()[..3]),
                 SampleFormat::F32 => out.copy_from_slice(&(s as f32 / 32768.0).to_le_bytes()),
             }
         }
@@ -138,6 +144,33 @@ mod tests {
         let src: Vec<u8> = [100i16, 300].iter().flat_map(|x| x.to_le_bytes()).collect();
         device_to_mono(&src, &fmt16, &mut out);
         assert_eq!(out[0], 200);
+    }
+
+    #[test]
+    fn packed_24_bit_roundtrip() {
+        let fmt24 = DeviceFormat {
+            sample_rate: 48_000,
+            channels: 2,
+            sample: SampleFormat::I24,
+        };
+        assert_eq!(fmt24.block_align(), 6);
+        let input = [0i16, 1234, -32768, 32767, -1];
+        let mut dev = vec![0u8; input.len() * fmt24.block_align()];
+        assert_eq!(mono_to_device(&input, &fmt24, &mut dev), input.len());
+        // 1234 << 8 = 0x04d200, little endian, on both channels.
+        assert_eq!(&dev[6..12], &[0x00, 0xd2, 0x04, 0x00, 0xd2, 0x04]);
+        let mut back = [0i16; 5];
+        device_to_mono(&dev, &fmt24, &mut back);
+        assert_eq!(back, input);
+        // A 24-bit device sample keeps its top 16 bits.
+        let src = [0x56, 0x34, 0x12];
+        let mono24 = DeviceFormat {
+            channels: 1,
+            ..fmt24
+        };
+        let mut out = [0i16; 1];
+        device_to_mono(&src, &mono24, &mut out);
+        assert_eq!(out[0], 0x1234);
     }
 
     #[test]

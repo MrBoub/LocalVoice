@@ -44,6 +44,7 @@ Het artifact bevat twee bestanden uit dezelfde code:
 | `.\LocalVoiceCli.exe --console` | De echte engine zonder venster, statistieken in de terminal |
 | `.\LocalVoiceCli.exe --console --pair` | ... en meteen koppelen (op beide pc's binnen 60 s starten) |
 | `.\LocalVoiceCli.exe --loopback` | Microfoon → eigen headset (latency van je eigen hardware) |
+| `.\LocalVoiceCli.exe --model` | Latency-model in gesimuleerde tijd (onderzoek, zie [`docs/latency-research.md`](docs/latency-research.md)) |
 
 **Instellingen op afstand:** in het instellingenvenster staat, zodra de pc's verbonden zijn, de sectie **Andere pc** met de schuiven, apparaten, lage-latency modus en live statistieken van de andere pc. Wijzigen kan alleen als op die pc het vinkje **Op afstand → Andere pc mag mijn instellingen wijzigen** aan staat (standaard aan). Een wijziging wordt op die pc opgeslagen en daar gemeld.
 

@@ -104,7 +104,7 @@ Afsluiten
 │        Gate + smart duck ◄──┼─ ref (remote │        Resampler (drift)    │
 │          │                  │   level)     │          ▲                  │
 │          ▼                  │              │        Jitter buffer        │
-│        Packetizer 5 ms      │              │          ▲                  │
+│        Packetizer 1 ms      │              │          ▲                  │
 │          │ SPSC ring        │              │          │ SPSC ring        │
 │          ▼                  │   UDP 47820  │          │                  │
 │        Net TX (encrypt) ────┼──────────────┼──► Net RX (decrypt, replay) │
@@ -130,11 +130,11 @@ Control:     discovery, keepalive, pairing, session handshake (eigen thread)
 
 ### Audio-pipeline
 
-**Formaat op de draad:** PCM, 48 kHz, 16-bit, mono, **frames van 5 ms** (240 samples = 480 bytes). Er is geen codec: Opus zou ≥5 ms extra vertraging geven, en ~770 kbit/s stelt op ethernet niets voor.
+**Formaat op de draad:** PCM, 48 kHz, 16-bit, mono, **frames van 1 ms** (48 samples = 96 bytes; protocolversie 2, tot en met versie 1 waren het frames van 5 ms). Er is geen codec: Opus zou ≥5 ms extra vertraging geven, en ~1,4 Mbit/s inclusief headers stelt op ethernet niets voor. Gangbare apparaatperiodes (3 ms, 10 ms) zijn hele milliseconden, dus een capture-periode wordt meteen verstuurd zonder te wachten tot een frame vol is (zie `docs/latency-research.md`).
 
 **Capture**
 - Shared mode (standaard): `IAudioClient3::InitializeSharedAudioStream` met de kleinste periode die het apparaat ondersteunt. Dat is vaak 10 ms, soms 2,67 ms. Ondersteunt het apparaat geen IAudioClient3, dan valt het terug op `IAudioClient` met de standaardperiode.
-- Formaatomzetting: vraag `AUTOCONVERTPCM | SRC_DEFAULT_QUALITY` aan. Downmixen naar mono gebeurt intern. Een apparaatperiode van 10 ms wordt opgedeeld in 2 frames van 5 ms.
+- Formaatomzetting: vraag `AUTOCONVERTPCM | SRC_DEFAULT_QUALITY` aan. Downmixen naar mono gebeurt intern. Een apparaatperiode van 10 ms wordt opgedeeld in 10 frames van 1 ms.
 - Lage-latency modus: exclusive mode met het kleinste ondersteunde formaat en de kleinste periode. Lukt dat niet (bijvoorbeeld `AUDCLNT_E_DEVICE_IN_USE` omdat Discord de mic heeft, of het formaat wordt niet ondersteund), dan valt het terug op shared mode met een tray-melding.
 - Streamcategorie: `AudioCategory_GameChat`, niet `Communications`. Zo voorkomen we dat Windows de game-audio 80% zachter zet.
 
@@ -146,7 +146,7 @@ Control:     discovery, keepalive, pairing, session handshake (eigen thread)
 - De regelaar stuurt op het **dal**, de minimale vulling per venster van 0,5 s, en niet op de gemiddelde vulling. Het doel is `2 ms + min(capture-periode van de ander, eigen render-periode) + headroom`. De zender stuurt zijn capture-periode mee in elk audiopakket. De periodeterm dekt het "kruismoment" waarop een zender-burst en een render-event van volgorde wisselen. `headroom` groeit met de grootte van een eventuele underrun (netwerkjitter) en zakt daarna met 1 ms per 5 minuten.
 - **Resampler:** cubic Hermite (Catmull-Rom), ~2 samples vertraging, zonder allocaties. De ratio wordt bijgestuurd door een PI-regelaar (KP=4, KI=0,1: kritisch gedempt, ~10 s inregeltijd), begrensd op ±1000 ppm (±1,7 cent, onhoorbaar).
 - **Te veel buffer** (meer dan 5 ms boven het doel): hele frames overslaan, bij voorkeur op een stil moment.
-- **Pakketverlies:** het laatste frame wordt herhaald met een fade-out over 5 ms, daarna volgt stilte, met een fade-in van 1 ms bij herstel. Te late en dubbele pakketten worden weggegooid. Een underrun geeft stilte zonder opnieuw te bufferen, zodat de stream verdergaat waar hij was.
+- **Pakketverlies:** het laatste frame wordt herhaald met een fade-out over één frame, daarna volgt stilte, met een fade-in van 1 ms bij herstel. Te late en dubbele pakketten worden weggegooid. Een underrun geeft stilte zonder opnieuw te bufferen, zodat de stream verdergaat waar hij was.
 - Gesimuleerd over 3 uur (±200 ppm, 10 ms↔10 ms en 5 ms↔2,67 ms, 1 ms jitter): 0 underruns, totale correctie gelijk aan de drift binnen ±1 ppm.
 
 ### Noise gate + slimme demping
@@ -296,7 +296,7 @@ Audio is in CI niet echt te testen. Daarom werken we in twee lagen:
 | D7 | Beveiliging | Eenmalig koppelen met 4-cijferige code, daarna versleuteld | Mic-audio is gevoelig. Voorkomt dat elk apparaat op het netwerk meeluistert | Interview | 2026-11-17 |
 | D8 | UI | Tray-icoon en globale mute-sneltoets. Rechtsklik voor instellingen | Minimaal, werkt tijdens fullscreen gamen | Interview | 2026-11-17 |
 | D9 | Overspraak | Noise gate met automatische drempel en één schuif voor gevoeligheid | Kost ~0 ms latency. Hoe gevoelig de mics zijn is onbekend, dus een handmatige correctie | Interview | 2026-11-17 |
-| D10 | Codec | Geen codec: PCM 48 kHz/16-bit/mono, frames van 5 ms | 0 ms codec-delay, ~770 kbit/s is triviaal op ethernet | Interview | 2026-11-17 |
+| D10 | Codec | Geen codec: PCM 48 kHz/16-bit/mono, frames van 1 ms (eerst 5 ms; 1 ms scheelt ~2 ms bij 3 ms-apparaten, zie `docs/latency-research.md`) | 0 ms codec-delay, ~770 kbit/s is triviaal op ethernet | Interview | 2026-11-17 |
 | D11 | Apparaat | Volgt de Windows-standaard (eConsole), te overschrijven in de instellingen | Nul configuratie, sluit aan bij de GameChat-categorie | Interview | 2026-11-17 |
 | D12 | Installatie | Portable exe met vinkje "Starten met Windows" | Geen installer nodig. Verbindt automatisch zodra beide pc's aan staan | Interview | 2026-11-17 |
 | D13 | Ducking | Streamcategorie GameChat in plaats van Communications | Voorkomt dat Windows de game-audio 80% zachter zet | Interview | 2026-11-17 |

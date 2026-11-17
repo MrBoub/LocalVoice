@@ -29,6 +29,8 @@ use crate::audio::sim::{Signal, SimBackend, SimDevice, RATE};
 use crate::crypto::Identity;
 use crate::engine::{Engine, EngineConfig, PairingUi, Snapshot};
 use crate::link::LinkStatus;
+use crate::playout::{JITTER_RESERVE, SAFETY};
+use crate::protocol::FRAME_MS;
 
 // ---------------------------------------------------------------------------
 // Test signal
@@ -559,7 +561,8 @@ pub fn run(s: &Scenario) -> Result<ScenarioReport, String> {
     }
     let expected_tones = ((s.seconds - s.warmup_s) as usize).saturating_sub(2 + s.missing_tones_ok);
     // How late the OS woke our simulated devices, versus what the jitter
-    // buffer is designed to absorb (2 x 2 ms margin + the smallest period).
+    // buffer is designed to absorb (jitter reserve + queue margin + the
+    // smallest period).
     let late = [a_to_b.sched_late_ms, b_to_a.sched_late_ms]
         .iter()
         .flat_map(|(x, y)| [*x, *y])
@@ -568,7 +571,7 @@ pub fn run(s: &Scenario) -> Result<ScenarioReport, String> {
         .iter()
         .map(|d| d.period as f64 / 48.0)
         .fold(f64::INFINITY, f64::min);
-    let absorbable_ms = 4.0 + min_period_ms;
+    let absorbable_ms = (JITTER_RESERVE + SAFETY) as f64 / 48.0 + min_period_ms;
     let mut timing_misses = Vec::new();
     for (name, r) in [("A→B", &a_to_b), ("B→A", &b_to_a)] {
         if r.tones_analysed < expected_tones {
@@ -611,6 +614,10 @@ pub fn run(s: &Scenario) -> Result<ScenarioReport, String> {
         inconclusive,
     })
 }
+
+/// Name of the scenario that mirrors the user's real hardware (PC1: 3 ms
+/// exclusive mic + headset; PC2: 3 ms exclusive mic, 10 ms shared headset).
+pub const REAL_PCS: &str = "echte pc's: PC1 3 ms excl ↔ PC2 3 ms mic / 10 ms gedeeld";
 
 /// The standard self-test set. `scale` multiplies durations (1.0 ≈ 12 s each).
 pub fn standard_scenarios(scale: f64) -> Vec<Scenario> {
@@ -657,6 +664,22 @@ pub fn standard_scenarios(scale: f64) -> Vec<Scenario> {
             (d("mic B", 128, -40.0), d("headset B", 128, -40.0)),
             30.0,
         ),
+        // The user's two PCs (field test): PC1 = Arctis Pro Wireless, mic
+        // and headset exclusive at 3 ms; PC2 = Arctis Nova 5, mic exclusive
+        // at 3 ms but the headset only in shared mode at 10 ms. Mic and
+        // headset of one headset share a clock (one USB dongle).
+        base(
+            REAL_PCS,
+            (
+                d("mic PC1", 144, 25.0).exclusive(),
+                d("headset PC1", 144, 25.0).exclusive(),
+            ),
+            (
+                d("mic PC2", 144, -15.0).exclusive(),
+                d("headset PC2", 480, -15.0),
+            ),
+            40.0,
+        ),
         Scenario {
             pairing: Pairing::ViaCode,
             ..base("eerste keer: koppelen met code", std_a(), std_b(), 52.0)
@@ -669,7 +692,7 @@ pub fn standard_scenarios(scale: f64) -> Vec<Scenario> {
                 seed: 42,
             },
             // Each lost packet may cost one (faded) dropout.
-            max_glitches: (secs * 200.0 * 0.005 * 3.0) as usize + 2,
+            max_glitches: (secs * (1000 / FRAME_MS) as f64 * 0.005 * 3.0) as usize + 2,
             ..base("netwerkjitter 2 ms + 0,5% verlies", std_a(), std_b(), 55.0)
         },
         Scenario {

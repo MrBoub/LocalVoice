@@ -30,6 +30,10 @@ pub struct SimDevice {
     pub period: u32,
     /// Clock error of this device in ppm (+ = runs fast).
     pub ppm: f64,
+    /// WASAPI exclusive event-driven mode (render only): a ping-pong buffer
+    /// of one period. Every event must deliver exactly one period, which the
+    /// device starts playing one period later; `padding` is reported as 0.
+    pub exclusive: bool,
 }
 
 impl SimDevice {
@@ -38,7 +42,14 @@ impl SimDevice {
             name: name.into(),
             period,
             ppm,
+            exclusive: false,
         }
+    }
+
+    /// The same device opened in exclusive mode ("Lage-latency modus").
+    pub fn exclusive(mut self) -> Self {
+        self.exclusive = true;
+        self
     }
     fn rate(&self) -> f64 {
         RATE * (1.0 + self.ppm * 1e-6)
@@ -48,8 +59,12 @@ impl SimDevice {
             name: format!("{} (sim)", self.name),
             format: format!("48000 Hz, 1 ch, sim, {:+.0} ppm", self.ppm),
             period_frames: self.period,
-            buffer_frames: self.period * 3,
-            low_latency: self.period < 480,
+            buffer_frames: if self.exclusive {
+                self.period
+            } else {
+                self.period * 3
+            },
+            low_latency: self.exclusive || self.period < 480,
             notice: None,
             device_id: self.name.clone(),
         }
@@ -188,11 +203,26 @@ impl AudioBackend for SimBackend {
                         written = played;
                     }
                     restarted = false;
-                    let padding = written - played;
-                    let room = (buffer - padding) as usize;
-                    let k = fill(&mut out[..room], padding as u32, dev.period).min(room);
-                    r.samples.extend_from_slice(&out[..k]);
-                    written += k as u64;
+                    if dev.exclusive {
+                        // Ping-pong: the half playing now was filled at the
+                        // previous event (or is the silent pre-roll); this
+                        // event fills the other half, played one period later.
+                        if written < played + period {
+                            r.samples.resize((played + period) as usize, 0);
+                            written = played + period;
+                        }
+                        let p = period as usize;
+                        let k = fill(&mut out[..p], 0, dev.period).min(p);
+                        out[k..p].fill(0);
+                        r.samples.extend_from_slice(&out[..p]);
+                        written += period;
+                    } else {
+                        let padding = written - played;
+                        let room = (buffer - padding) as usize;
+                        let k = fill(&mut out[..room], padding as u32, dev.period).min(room);
+                        r.samples.extend_from_slice(&out[..k]);
+                        written += k as u64;
+                    }
                     drop(r);
                     n += 1;
                     let late = sleep_until(at(t0, n * period, rate));

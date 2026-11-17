@@ -9,12 +9,18 @@
 /// UDP port used for discovery, control and audio.
 pub const PORT: u16 = 47820;
 /// Bumped on any incompatible wire change; peers with another version are ignored.
-pub const PROTOCOL_VERSION: u8 = 1;
+/// 2: audio frames of 1 ms instead of 5 ms.
+pub const PROTOCOL_VERSION: u8 = 2;
 
 /// Audio format on the wire: 48 kHz, 16-bit signed, mono.
 pub const SAMPLE_RATE: u32 = 48_000;
-/// One frame = 5 ms of audio.
-pub const FRAME_MS: u32 = 5;
+/// One frame = 1 ms of audio. Common device periods are whole milliseconds
+/// (3 ms = 144 samples exclusive, 10 ms shared), so a capture period always
+/// ends exactly on a frame boundary and is sent at once: with 5 ms frames a
+/// 3 ms device waited 0-2 ms extra for its frame to fill, and its packets
+/// arrived in an irregular 3/6 ms rhythm. 1000 packets/s are ~1.4 Mbit/s
+/// per direction including headers: nothing on a wired LAN.
+pub const FRAME_MS: u32 = 1;
 pub const FRAME_SAMPLES: usize = (SAMPLE_RATE * FRAME_MS / 1000) as usize;
 pub const FRAME_BYTES: usize = FRAME_SAMPLES * 2;
 
@@ -79,7 +85,7 @@ impl Header {
     }
 }
 
-/// One 5 ms frame of mono audio.
+/// One frame (1 ms) of mono audio.
 pub type Frame = [i16; FRAME_SAMPLES];
 
 /// Audio payload: `capture_period u16 LE | FRAME_SAMPLES x i16 LE`.
@@ -336,10 +342,12 @@ mod tests {
 
         // Wrong header version.
         let mut b = good;
-        b[0] = 2;
+        b[0] = PROTOCOL_VERSION + 1;
         assert_eq!(
             Beacon::decode(&b),
-            Err(BeaconError::Header(ParseError::WrongVersion(2)))
+            Err(BeaconError::Header(ParseError::WrongVersion(
+                PROTOCOL_VERSION + 1
+            )))
         );
         // Another packet type.
         let mut b = good;
@@ -388,9 +396,13 @@ mod tests {
     }
 
     #[test]
-    fn frame_is_5ms_at_48k() {
-        assert_eq!(FRAME_SAMPLES, 240);
-        assert_eq!(FRAME_BYTES, 480);
+    fn frame_is_1ms_at_48k() {
+        assert_eq!(FRAME_SAMPLES, 48);
+        assert_eq!(FRAME_BYTES, 96);
+        // Typical device periods are whole frames: no framing wait.
+        for period in [144, 480, 96, 240] {
+            assert_eq!(period % FRAME_SAMPLES, 0);
+        }
     }
 
     #[test]

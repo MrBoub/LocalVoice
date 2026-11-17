@@ -11,6 +11,7 @@ pub mod engine;
 pub mod gate;
 pub mod harness;
 pub mod jitter;
+pub mod latency_model;
 pub mod link;
 pub mod logfile;
 pub mod platform;

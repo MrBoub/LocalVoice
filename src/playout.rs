@@ -6,7 +6,10 @@
 //!
 //! * **Buffer target** – the controller regulates the *minimum* buffer fill
 //!   seen over each 0.5 s window (the trough) towards a target of
-//!   `SAFETY + min(remote capture period, local render period) + headroom`.
+//!   `JITTER_RESERVE + queue margin + min(remote capture period, local
+//!   render period) + headroom`. The queue margin is how much more than one period
+//!   a render event has recently asked for (at most `SAFETY`): 0 for an
+//!   exclusive-mode device, which always asks for exactly one period.
 //!   The period term covers the moment, once per clock-beat cycle, where a
 //!   render event and a sender burst swap order; it is derived from the live
 //!   device periods (the sender reports its own in every packet), so any
@@ -24,8 +27,15 @@
 use crate::jitter::{JitterBuffer, Pop};
 use crate::protocol::{Frame, FRAME_SAMPLES, SAMPLE_RATE};
 
-/// Samples kept in reserve at the buffer's lowest point (2 ms).
+/// Device-queue margin: the render callback keeps one period plus this much
+/// queued in a shared-mode device (2 ms).
 pub const SAFETY: usize = SAMPLE_RATE as usize / 500;
+/// Samples kept in reserve at the buffer's lowest point for timing jitter
+/// (thread wake-ups, network): 1 ms. Measured scheduler lateness on the
+/// user's PCs is 0.6-1 ms and on a wired LAN the network adds < 0.1 ms;
+/// bigger hiccups raise `headroom` (underrun) or insert a stall (near-empty
+/// dip), so the reserve adapts upward on its own.
+pub const JITTER_RESERVE: usize = SAMPLE_RATE as usize / 1000;
 /// Upper limit for underrun-driven extra headroom (20 ms).
 const MAX_HEADROOM: f64 = SAMPLE_RATE as f64 / 50.0;
 /// Headroom decay: 1 ms per 5 minutes, expressed per controller window.
@@ -54,9 +64,96 @@ const STALL_MAX_WAIT: u32 = 2;
 /// every other window; steering on the minimum over 2 s sees those dips.
 const HISTORY: usize = 4;
 
+/// Largest headroom increase from one underrun (5 ms): the silence played
+/// can be much longer than the shortfall that caused it.
+const MAX_BUMP: usize = SAMPLE_RATE as usize / 200;
+
 /// Gain ramp steps per sample.
 const FADE_IN_STEP: f32 = 1.0 / 48.0; // 1 ms
-const FADE_OUT_STEP: f32 = 1.0 / FRAME_SAMPLES as f32; // over one 5 ms frame
+const FADE_OUT_STEP: f32 = 1.0 / FRAME_SAMPLES as f32; // over one frame
+
+/// Smallest device-queue margin [`RenderQueue`] goes down to (0.5 ms).
+pub const MIN_QUEUE_MARGIN: usize = SAMPLE_RATE as usize / 2000;
+/// Padding below the margin at an event that still counts as "the device
+/// took exactly one period" (0.1 ms; an engine may take a sample more or
+/// less now and then).
+pub const PULL_TOLERANCE: usize = SAMPLE_RATE as usize / 10_000;
+
+/// How many samples the render callback writes at a device event: enough to
+/// keep one period plus a margin (at most [`SAFETY`]) queued in the device,
+/// but never more than the device has room for. In exclusive mode the
+/// device always asks for exactly one period (`padding` 0, `room` = period).
+///
+/// The margin protects against our render thread waking late while the
+/// device keeps playing. Whether it does anything depends on the device: a
+/// sound card that plays our buffer continuously eats into the margin by
+/// the wake-up lateness, but the Windows audio engine (shared mode) takes
+/// exactly one period per pass and signals us right after, so there the
+/// padding at every event is the margin itself, however late we wake, and
+/// the margin is pure delay (if we miss a whole pass, 2 ms would not save
+/// it either). So: watch the lowest padding at an event over 2 s. If
+/// nothing of the margin was ever eaten (within [`PULL_TOLERANCE`]), the
+/// device pulls in periods and the margin shrinks by 0.25 ms per 2 s down
+/// to [`MIN_QUEUE_MARGIN`]; as soon as anything is eaten the device plays
+/// continuously and the margin is [`SAFETY`] again, as before.
+pub struct RenderQueue {
+    margin: usize,
+    window_low: usize,
+    window_samples: usize,
+}
+
+impl Default for RenderQueue {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RenderQueue {
+    /// Adaptation window: 2 s of requested audio.
+    const WINDOW: usize = SAMPLE_RATE as usize * 2;
+    /// Largest decrease per window (0.25 ms).
+    const STEP_DOWN: usize = SAMPLE_RATE as usize / 4000;
+
+    pub fn new() -> Self {
+        RenderQueue {
+            margin: SAFETY,
+            window_low: usize::MAX,
+            window_samples: 0,
+        }
+    }
+
+    /// Current margin above one period, in samples.
+    pub fn margin(&self) -> usize {
+        self.margin
+    }
+
+    /// Samples to write now for a device that still holds `padding` and has
+    /// room for `room` more.
+    pub fn request(&mut self, period: usize, padding: usize, room: usize) -> usize {
+        let want = (period + self.margin).saturating_sub(padding).min(room);
+        if want == 0 {
+            return 0;
+        }
+        self.window_low = self.window_low.min(padding);
+        self.window_samples += want;
+        if self.window_samples >= Self::WINDOW {
+            let low = self.window_low;
+            self.window_low = usize::MAX;
+            self.window_samples = 0;
+            // Exclusive mode reports padding 0: the margin does not matter
+            // there (the device asks for exactly one period) and stays full.
+            let eaten = self.margin.saturating_sub(low);
+            self.margin = if low == 0 || eaten > PULL_TOLERANCE {
+                SAFETY
+            } else {
+                self.margin
+                    .saturating_sub(Self::STEP_DOWN)
+                    .max(MIN_QUEUE_MARGIN)
+            };
+        }
+        want
+    }
+}
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct PlayoutStats {
@@ -120,6 +217,10 @@ pub struct Playout {
     stall_wait: u32,
     /// Troughs of the last few windows; their minimum steers the controller.
     troughs: [usize; HISTORY],
+    /// Largest render request above one render period, in this window and
+    /// in the last few (same ring index as `troughs`).
+    window_excess: usize,
+    excess: [usize; HISTORY],
     trough_idx: usize,
     windows: u32,
     pub stats: PlayoutStats,
@@ -167,6 +268,9 @@ impl Playout {
             stall_pending: 0,
             stall_wait: 0,
             troughs: [usize::MAX; HISTORY],
+            // Until requests have been seen, assume the worst (full margin).
+            window_excess: 0,
+            excess: [SAFETY; HISTORY],
             trough_idx: 0,
             windows: 0,
             stats: PlayoutStats::default(),
@@ -191,11 +295,23 @@ impl Playout {
     ///
     /// At the "crossing" moment a render event can arrive just before the
     /// sender's burst. That event still takes up to one render period plus
-    /// the device-queue margin (`SAFETY`) from the buffer, so the trough must
-    /// cover `min(burst, period)` *and* two safety margins. With only one
-    /// margin, precise timers (found on a quiet Windows PC) ran it dry.
+    /// whatever the device queue is short of (up to `SAFETY` with
+    /// [`RenderQueue`]) from the buffer, so the trough must cover
+    /// `min(burst, period)`, that queue margin *and* a jitter reserve. With
+    /// only one margin, precise timers (found on a quiet Windows PC) ran it
+    /// dry. The queue margin is measured: an exclusive-mode device always
+    /// asks for exactly one period and needs none.
     pub fn target(&self) -> usize {
-        2 * SAFETY + self.remote_period.min(self.render_period) + self.headroom as usize
+        JITTER_RESERVE
+            + self.queue_margin()
+            + self.remote_period.min(self.render_period)
+            + self.headroom as usize
+    }
+
+    /// Largest recent render request above one render period (≤ `SAFETY`).
+    fn queue_margin(&self) -> usize {
+        let seen = self.excess.iter().copied().max().unwrap_or(SAFETY);
+        seen.max(self.window_excess).min(SAFETY)
     }
 
     /// Samples ready to play: rest of the current frame + queued frames.
@@ -206,10 +322,11 @@ impl Playout {
     /// Fills `out` completely. Call once per device event.
     pub fn render(&mut self, out: &mut [i16]) {
         if !self.primed {
-            // Start once the buffer holds the target plus one sender burst:
-            // right after starting a render takes about that much, so the
-            // first trough lands on the target instead of below it.
-            let start_at = self.target() + self.remote_period.max(FRAME_SAMPLES);
+            // Start once the buffer holds the target plus one sender burst
+            // or this render request, whichever is larger: right after
+            // starting a render takes about that much, so the first trough
+            // lands on the target instead of below it.
+            let start_at = self.target() + self.remote_period.max(FRAME_SAMPLES).max(out.len());
             // A backlog (packets that piled up while the device was being
             // opened) would only add latency: keep just what we start with.
             while self.fill() > start_at + FRAME_SAMPLES && self.jb.queued_frames() > 1 {
@@ -223,6 +340,9 @@ impl Playout {
             }
             self.primed = true;
         }
+        self.window_excess = self
+            .window_excess
+            .max(out.len().saturating_sub(self.render_period));
         let step = 1.0 + self.stats.ppm * 1e-6;
         self.stats.rendered += out.len() as u64;
         self.stats.resampled += out.len() as f64 * self.stats.ppm * 1e-6;
@@ -300,10 +420,8 @@ impl Playout {
                 if self.in_underrun {
                     // We had to play silence: keep that much more in reserve.
                     if self.windows >= SETTLE_WINDOWS {
-                        // One glitch raises the reserve by at most one frame:
-                        // the silence played can be much longer than the
-                        // shortfall that caused it.
-                        let bump = self.empty_run.min(FRAME_SAMPLES) as f64;
+                        // One glitch raises the reserve by at most MAX_BUMP.
+                        let bump = self.empty_run.min(MAX_BUMP) as f64;
                         self.headroom = (self.headroom + bump).min(MAX_HEADROOM);
                     }
                     self.in_underrun = false;
@@ -360,6 +478,10 @@ impl Playout {
             self.stall_wait += 1;
         }
         self.troughs[self.trough_idx] = trough;
+        if self.primed {
+            self.excess[self.trough_idx] = self.window_excess;
+        }
+        self.window_excess = 0;
         self.trough_idx = (self.trough_idx + 1) % HISTORY;
         let low = self.troughs.iter().copied().min().unwrap_or(trough);
 
@@ -367,11 +489,11 @@ impl Playout {
         let target = self.target();
         self.stats.target = target;
         self.stats.headroom = self.headroom as usize;
-        if self.primed && trough < SAFETY && self.stall_pending == 0 {
+        if self.primed && trough < JITTER_RESERVE && self.stall_pending == 0 {
             // Dangerously close to empty (a dip the slow controller cannot
             // catch in time): insert silence in the next pause. Dips down to
             // the target minus one period are expected and left alone.
-            self.stall_pending = (2 * SAFETY - trough).div_ceil(FRAME_SAMPLES);
+            self.stall_pending = (2 * JITTER_RESERVE - trough).div_ceil(FRAME_SAMPLES);
             self.skip_pending = 0;
             // A near-empty dip means the reserve was too small (wireless
             // headsets deliver mic audio in irregular bursts): add 1 ms, so we
@@ -470,7 +592,7 @@ mod tests {
     }
 
     /// Simulates a sender whose clock is off by `drift_ppm`, delivering bursts
-    /// of `burst` frames over a network with up to `jitter_ms` of jitter and
+    /// of `burst` samples (its capture period, whole frames) over a network with up to `jitter_ms` of jitter and
     /// `loss` packet loss, to a receiver rendering every `render_period`
     /// samples, for `seconds`.
     fn simulate(
@@ -481,13 +603,37 @@ mod tests {
         render_period: usize,
         seconds: f64,
     ) -> SimResult {
+        simulate_dev(
+            drift_ppm,
+            burst,
+            jitter_ms,
+            loss,
+            render_period,
+            false,
+            seconds,
+        )
+    }
+
+    /// [`simulate`] with a choice of render device: `exclusive` asks for
+    /// exactly one period per event (WASAPI exclusive ping-pong buffer).
+    fn simulate_dev(
+        drift_ppm: f64,
+        burst: usize,
+        jitter_ms: f64,
+        loss: f64,
+        render_period: usize,
+        exclusive: bool,
+        seconds: f64,
+    ) -> SimResult {
         let rate = SAMPLE_RATE as f64;
         let mut rng = Lcg(12345);
         let mut p = Playout::new();
         p.set_render_period(render_period);
         let mut out = vec![0i16; render_period * 2];
 
-        let send_interval = burst as f64 * FRAME_SAMPLES as f64 / rate / (1.0 + drift_ppm * 1e-6);
+        let send_interval = burst as f64 / rate / (1.0 + drift_ppm * 1e-6);
+        let remote_period = burst;
+        let burst = burst / FRAME_SAMPLES;
         let render_interval = render_period as f64 / rate;
         let margin = SAFETY; // device queue target above one period
         let mut next_send = 0.0;
@@ -524,11 +670,15 @@ mod tests {
             in_flight.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
             let ready = in_flight.iter().take_while(|(a, _)| *a <= t).count();
             for (_, s) in in_flight.drain(..ready) {
-                p.push(s, burst * FRAME_SAMPLES, &frame);
+                p.push(s, remote_period, &frame);
             }
             device_queue = (device_queue - (t - last_render_t) * rate).max(0.0);
             last_render_t = t;
-            let want = (render_period + margin).saturating_sub(device_queue as usize);
+            let want = if exclusive {
+                render_period
+            } else {
+                (render_period + margin).saturating_sub(device_queue as usize)
+            };
             p.render(&mut out[..want]);
             device_queue += want as f64;
             next_render += render_interval;
@@ -583,45 +733,125 @@ mod tests {
 
     #[test]
     fn three_hours_sender_fast_10ms_devices() {
-        let r = simulate(200.0, 2, 1.0, 0.0, 480, THREE_HOURS);
+        let r = simulate(200.0, 480, 1.0, 0.0, 480, THREE_HOURS);
         check("+200 ppm, 10 ms", &r, 200.0);
     }
 
     #[test]
     fn three_hours_sender_slow_mixed_devices() {
-        let r = simulate(-200.0, 1, 1.0, 0.0, 128, THREE_HOURS);
+        let r = simulate(-200.0, 240, 1.0, 0.0, 128, THREE_HOURS);
         check("-200 ppm, 5 ms -> 2.67 ms", &r, -200.0);
     }
 
     #[test]
     fn three_hours_sender_slow_10ms_devices() {
-        let r = simulate(-200.0, 2, 1.0, 0.0, 480, THREE_HOURS);
+        let r = simulate(-200.0, 480, 1.0, 0.0, 480, THREE_HOURS);
         check("-200 ppm, 10 ms", &r, -200.0);
     }
 
     #[test]
     fn same_period_both_sides_slow_drift() {
         // Worst case for beating: equal periods, tiny drift (crossing every ~8 min).
-        let r = simulate(20.0, 2, 0.5, 0.0, 480, THREE_HOURS);
+        let r = simulate(20.0, 480, 0.5, 0.0, 480, THREE_HOURS);
         check("+20 ppm, 10 ms -> 10 ms", &r, 20.0);
     }
 
     #[test]
+    fn three_hours_exclusive_render_equal_periods() {
+        // Exclusive render (no queue margin in the target) at the sender's
+        // period: the crossing moment must still not run the buffer dry.
+        let r = simulate_dev(30.0, 240, 1.0, 0.0, 240, true, THREE_HOURS);
+        check("+30 ppm, 5 ms -> 5 ms exclusive", &r, 30.0);
+        let r = simulate_dev(-30.0, 240, 1.0, 0.0, 144, true, THREE_HOURS);
+        check("-30 ppm, 5 ms -> 3 ms exclusive", &r, -30.0);
+    }
+
+    #[test]
+    fn three_hours_users_pcs() {
+        // The field setup: 3 ms mics; PC1 renders exclusive at 3 ms, PC2
+        // shared at 10 ms.
+        let r = simulate_dev(40.0, 144, 1.0, 0.0, 144, true, THREE_HOURS);
+        check("+40 ppm, 3 ms -> 3 ms exclusive", &r, 40.0);
+        let r = simulate(-40.0, 144, 1.0, 0.0, 480, THREE_HOURS);
+        check("-40 ppm, 3 ms -> 10 ms shared", &r, -40.0);
+    }
+
+    #[test]
+    fn exclusive_render_needs_no_queue_margin() {
+        let mut p = Playout::new();
+        p.set_render_period(144);
+        let f = [100i16; FRAME_SAMPLES];
+        p.push(0, 240, &f);
+        assert_eq!(p.target(), JITTER_RESERVE + SAFETY + 144);
+        let mut out = [0i16; 144];
+        let mut seq = 1;
+        for _ in 0..(3 * SAMPLE_RATE as usize / 144) {
+            while p.fill() < 1000 {
+                p.push(seq, 240, &f);
+                seq += 1;
+            }
+            p.render(&mut out);
+        }
+        assert_eq!(p.stats.underruns, 0);
+        // Constant one-period requests for > 2 s: the margin is gone.
+        assert_eq!(p.target(), JITTER_RESERVE + 144);
+    }
+
+    #[test]
+    fn render_queue_margin_follows_the_device() {
+        let period = 480;
+        // Windows engine: one period taken per pass, the event right after:
+        // the padding at an event is exactly the margin. Shrinks to the floor.
+        let mut q = RenderQueue::new();
+        let mut queued = 0usize;
+        for _ in 0..2000 {
+            queued = queued.saturating_sub(period);
+            queued += q.request(period, queued, 3 * period - queued);
+        }
+        assert_eq!(q.margin(), MIN_QUEUE_MARGIN);
+        // A sample more or less per pass still counts as pulling.
+        let mut q = RenderQueue::new();
+        let mut queued = 0usize;
+        for i in 0..2000 {
+            queued = queued.saturating_sub(period + i % 2);
+            queued += q.request(period, queued, 3 * period - queued);
+        }
+        assert_eq!(q.margin(), MIN_QUEUE_MARGIN);
+        // Continuously playing card, woken up 0.1-0.6 ms late: full margin.
+        let mut q = RenderQueue::new();
+        let mut queued = 0usize;
+        for i in 0..2000 {
+            let late = if i % 7 == 0 { 29 } else { 5 };
+            queued = queued.saturating_sub(period + late);
+            queued += q.request(period, queued, 3 * period - queued);
+            queued += late; // the next event comes `late` samples earlier again
+        }
+        assert_eq!(q.margin(), SAFETY);
+        // Ran dry: back to the full margin at once.
+        q.request(period, 0, 3 * period);
+        for _ in 0..300 {
+            q.request(period, 0, 3 * period);
+        }
+        assert_eq!(q.margin(), SAFETY);
+    }
+
+    #[test]
     fn packet_loss_is_concealed_and_bounded() {
-        let r = simulate(100.0, 2, 1.0, 0.001, 480, 1800.0);
+        let r = simulate(100.0, 480, 1.0, 0.001, 480, 1800.0);
         println!(
             "loss 0.1%: underruns {} concealed {} trough max {:.2} ms avg above target {:.2} ms",
             r.underruns_after_warmup, r.concealed, r.max_trough_ms_after_warmup, r.avg_excess_ms
         );
-        // ~720 packets lost in 30 min; each may cost at most one glitch.
-        assert!(r.underruns_after_warmup + r.concealed < 1000);
-        // Target is 2*SAFETY + 10 ms = 14 ms; one extra burst plus skip slack on top.
+        // 0.1% of the packets are lost; each may cost at most one glitch.
+        let lost = 1800.0 * (SAMPLE_RATE as f64 / FRAME_SAMPLES as f64) * 0.001;
+        assert!(((r.underruns_after_warmup + r.concealed) as f64) < 1.4 * lost);
+        // Target is 1 + 2 + 10 ms = 13 ms; one extra burst plus skip slack on top.
         assert!(r.max_trough_ms_after_warmup < 27.0);
     }
 
     #[test]
     fn bursty_sender_smooth_receiver() {
-        let r = simulate(50.0, 2, 0.5, 0.0, 128, 600.0);
+        let r = simulate(50.0, 480, 0.5, 0.0, 128, 600.0);
         check("+50 ppm, 10 ms -> 2.67 ms", &r, 50.0);
     }
 }
