@@ -3,6 +3,7 @@
 
 pub mod audio;
 pub mod jitter;
+pub mod link;
 pub mod playout;
 pub mod protocol;
 #[cfg(windows)]

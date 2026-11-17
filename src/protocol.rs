@@ -119,9 +119,228 @@ pub fn decode_audio(payload: &[u8], frame: &mut Frame) -> Option<u16> {
     Some(period)
 }
 
+// ---------------------------------------------------------------------------
+// Discovery beacon (type 0x01, plaintext)
+// ---------------------------------------------------------------------------
+
+/// Number of bytes in an identity [`Fingerprint`].
+pub const FINGERPRINT_LEN: usize = 8;
+
+/// Short identifier of an installation's static public key.
+///
+/// It is only a *hint* used to recognise the paired PC in discovery
+/// beacons: anyone can put any fingerprint in a beacon. Real authentication
+/// happens in the Noise handshake, which proves possession of the full key.
+/// The crypto module derives it from the static public key (e.g. the first
+/// 8 bytes of a hash of it).
+///
+/// `Ord` is used for the deterministic "who starts the handshake" tie-break.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Fingerprint(pub [u8; FINGERPRINT_LEN]);
+
+impl std::fmt::Display for Fingerprint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for b in self.0 {
+            write!(f, "{b:02x}")?;
+        }
+        Ok(())
+    }
+}
+
+/// Identifies a LocalVoice beacon among other broadcast traffic on the port.
+pub const BEACON_MAGIC: [u8; 4] = *b"LVOX";
+/// Beacon flag bit 0: the sender has its "Koppelen…" (pairing) window open.
+const FLAG_PAIRING_OPEN: u8 = 0x01;
+
+/// Beacon payload:
+/// `magic "LVOX" | version u8 | fingerprint 8 B | flags u8 | port u16 LE`.
+pub const BEACON_PAYLOAD_LEN: usize = 4 + 1 + FINGERPRINT_LEN + 1 + 2;
+pub const BEACON_PACKET_LEN: usize = HEADER_LEN + BEACON_PAYLOAD_LEN;
+
+/// Contents of a discovery broadcast. Deliberately tiny: no PC names or
+/// user names ever go over the wire in plaintext (spec: "Netwerk").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Beacon {
+    /// Fingerprint of the sender's static public key.
+    pub fingerprint: Fingerprint,
+    /// The sender is in pairing mode and accepts a pairing handshake.
+    pub pairing_open: bool,
+    /// UDP port the sender receives audio/control on (normally [`PORT`]).
+    pub port: u16,
+}
+
+/// Why a datagram is not a valid beacon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BeaconError {
+    /// The common header itself is malformed.
+    Header(ParseError),
+    /// A valid packet, but not of type [`PacketType::Discovery`].
+    NotDiscovery(PacketType),
+    /// The payload has the wrong size (contains the actual size).
+    BadLength(usize),
+    /// The payload does not start with [`BEACON_MAGIC`].
+    BadMagic,
+    /// The beacon was made by an incompatible protocol version.
+    WrongVersion(u8),
+    /// Port 0 cannot be sent to.
+    BadPort,
+}
+
+impl From<ParseError> for BeaconError {
+    fn from(e: ParseError) -> Self {
+        BeaconError::Header(e)
+    }
+}
+
+impl Beacon {
+    /// Serialises a complete beacon datagram into `out`. Never allocates.
+    /// The header counter is unused for discovery and always 0.
+    pub fn encode(&self, out: &mut [u8; BEACON_PACKET_LEN]) {
+        let n = Header {
+            kind: PacketType::Discovery,
+            counter: 0,
+        }
+        .write(out);
+        let p = &mut out[n..];
+        p[0..4].copy_from_slice(&BEACON_MAGIC);
+        p[4] = PROTOCOL_VERSION;
+        p[5..13].copy_from_slice(&self.fingerprint.0);
+        p[13] = if self.pairing_open {
+            FLAG_PAIRING_OPEN
+        } else {
+            0
+        };
+        p[14..16].copy_from_slice(&self.port.to_le_bytes());
+    }
+
+    /// Parses a complete received datagram as a beacon.
+    pub fn decode(datagram: &[u8]) -> Result<Beacon, BeaconError> {
+        let (header, payload) = Header::parse(datagram)?;
+        if header.kind != PacketType::Discovery {
+            return Err(BeaconError::NotDiscovery(header.kind));
+        }
+        Self::decode_payload(payload)
+    }
+
+    /// Parses a beacon payload (the part after [`Header::parse`]).
+    /// Unknown flag bits are ignored so later versions can add flags.
+    pub fn decode_payload(p: &[u8]) -> Result<Beacon, BeaconError> {
+        if p.len() != BEACON_PAYLOAD_LEN {
+            return Err(BeaconError::BadLength(p.len()));
+        }
+        if p[0..4] != BEACON_MAGIC {
+            return Err(BeaconError::BadMagic);
+        }
+        if p[4] != PROTOCOL_VERSION {
+            return Err(BeaconError::WrongVersion(p[4]));
+        }
+        let fingerprint = Fingerprint(p[5..13].try_into().expect("slice is 8 bytes"));
+        let pairing_open = p[13] & FLAG_PAIRING_OPEN != 0;
+        let port = u16::from_le_bytes([p[14], p[15]]);
+        if port == 0 {
+            return Err(BeaconError::BadPort);
+        }
+        Ok(Beacon {
+            fingerprint,
+            pairing_open,
+            port,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sample_beacon() -> Beacon {
+        Beacon {
+            fingerprint: Fingerprint([1, 2, 3, 4, 5, 6, 7, 8]),
+            pairing_open: true,
+            port: PORT,
+        }
+    }
+
+    #[test]
+    fn beacon_roundtrip() {
+        for pairing_open in [false, true] {
+            let b = Beacon {
+                pairing_open,
+                ..sample_beacon()
+            };
+            let mut buf = [0u8; BEACON_PACKET_LEN];
+            b.encode(&mut buf);
+            assert_eq!(&buf[HEADER_LEN..HEADER_LEN + 4], b"LVOX");
+            assert_eq!(Beacon::decode(&buf), Ok(b));
+        }
+        assert_eq!(BEACON_PACKET_LEN, 26);
+        assert_eq!(Fingerprint([0xab; 8]).to_string(), "abababababababab");
+    }
+
+    #[test]
+    fn beacon_rejects_garbage() {
+        let mut good = [0u8; BEACON_PACKET_LEN];
+        sample_beacon().encode(&mut good);
+
+        // Empty and random junk.
+        assert_eq!(
+            Beacon::decode(&[]),
+            Err(BeaconError::Header(ParseError::TooShort))
+        );
+        assert!(Beacon::decode(&[0x55; 40]).is_err());
+        assert!(Beacon::decode(&[1, 1, 0, 0, 0, 0, 0, 0, 0, 0]).is_err());
+
+        // Wrong header version.
+        let mut b = good;
+        b[0] = 2;
+        assert_eq!(
+            Beacon::decode(&b),
+            Err(BeaconError::Header(ParseError::WrongVersion(2)))
+        );
+        // Another packet type.
+        let mut b = good;
+        b[1] = PacketType::Audio as u8;
+        assert_eq!(
+            Beacon::decode(&b),
+            Err(BeaconError::NotDiscovery(PacketType::Audio))
+        );
+        // Wrong magic.
+        let mut b = good;
+        b[HEADER_LEN] = b'X';
+        assert_eq!(Beacon::decode(&b), Err(BeaconError::BadMagic));
+        // Wrong version inside the payload.
+        let mut b = good;
+        b[HEADER_LEN + 4] = 9;
+        assert_eq!(Beacon::decode(&b), Err(BeaconError::WrongVersion(9)));
+        // Truncated and overlong.
+        assert_eq!(
+            Beacon::decode(&good[..BEACON_PACKET_LEN - 1]),
+            Err(BeaconError::BadLength(BEACON_PAYLOAD_LEN - 1))
+        );
+        let mut long = good.to_vec();
+        long.push(0);
+        assert_eq!(
+            Beacon::decode(&long),
+            Err(BeaconError::BadLength(BEACON_PAYLOAD_LEN + 1))
+        );
+        // Port 0.
+        let mut b = good;
+        b[BEACON_PACKET_LEN - 2..].copy_from_slice(&[0, 0]);
+        assert_eq!(Beacon::decode(&b), Err(BeaconError::BadPort));
+    }
+
+    #[test]
+    fn beacon_ignores_unknown_flags() {
+        let mut b = [0u8; BEACON_PACKET_LEN];
+        Beacon {
+            pairing_open: false,
+            ..sample_beacon()
+        }
+        .encode(&mut b);
+        b[HEADER_LEN + 13] = 0b1111_1110; // future flags, pairing bit clear
+        assert!(!Beacon::decode(&b).unwrap().pairing_open);
+        b[HEADER_LEN + 13] = 0xff;
+        assert!(Beacon::decode(&b).unwrap().pairing_open);
+    }
 
     #[test]
     fn frame_is_5ms_at_48k() {
