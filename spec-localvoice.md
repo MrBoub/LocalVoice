@@ -313,6 +313,10 @@ Audio is in CI niet echt te testen. Daarom werken we in twee lagen:
 | D24 | Resampler | Eigen cubic-Hermite-resampler in plaats van `rubato` | Continu variabele ratio zonder allocaties of extra blokvertraging, ~2 samples latency. Voor spraak ruim voldoende kwaliteit | Interview | 2026-11-17 |
 | D25 | Buffer-doel | Regelen op de dal-vulling met doel `2 ms + min(periode ander, eigen periode) + adaptieve headroom`. De zender stuurt zijn capture-periode mee | Geen kalibratie per headset nodig (eis van de gebruiker: verschillende headsets). De simulatie liet zien dat een vast doel van 2 ms bij gelijke periodes (10↔10 ms) elke ~50 s een underrun gaf | Interview | 2026-11-17 |
 | D26 | Verzenden | Direct vanuit de capture-thread (blocking UDP-send) in plaats van een aparte TX-thread | Een send op LAN kost ≈ 10 µs, een extra thread voegt alleen een wachtrij-hop toe. De gekloonde socket mag niet non-blocking zijn, want hij deelt de OS-socket met RX | Interview | 2026-11-17 |
+| D27 | Koppelcode | Initiator legt zich vooraf vast met een commitment (hash van eigen sleutel + nonce in bericht 1, nonce pas in bericht 3) | Zonder commitment kan een aanvaller offline sleutels zoeken tot de 4-cijferige codes gelijk zijn; met commitment is de kans echt 1 op 10.000 | Interview | 2026-11-17 |
+| D28 | Pakkettype | Na ontsleutelen exacte lengte per type controleren; audio-volgnummer zit ín de versleutelde payload | Het type-byte in de header is niet geauthenticeerd (snow heeft geen associated data); de header-teller is de nonce en wordt gedeeld met keepalives | Interview | 2026-11-17 |
+| D29 | Testharnas | Twee volledige engines in één proces met gesimuleerde geluidskaarten (eigen klok/periode), netwerk-emulator en echte UDP; analyse van latency, tikjes en gaten; draait in CI | Hele keten automatisch testbaar zonder hardware; vond meerdere echte bugs (opstart-headroom, skip midden in toon) | Interview | 2026-11-17 |
+| D30 | Diagnosemodus | `--console` draait dezelfde engine zonder UI | Testen op echte pc's kan zonder dat de tray-UI al bewezen werkt | Interview | 2026-11-17 |
 
 ---
 
