@@ -52,6 +52,11 @@ pub struct ModelCfg {
     /// arrives in one burst afterwards (irregular radio bursts).
     pub radio_gap_prob: f64,
     pub radio_gap_ms: f64,
+    /// Radio trouble in episodes: when `radio_cycle_s` > 0, gaps only occur
+    /// in the first `radio_episode_s` of every `radio_cycle_s` seconds
+    /// (interference that comes and goes). 0: gaps all the time.
+    pub radio_episode_s: f64,
+    pub radio_cycle_s: f64,
     /// One-way network delay and extra random 0..jitter (FIFO kept).
     pub net_ms: f64,
     pub net_jitter_ms: f64,
@@ -78,6 +83,8 @@ impl ModelCfg {
             spike_ms: 0.7,
             radio_gap_prob: 0.0,
             radio_gap_ms: 0.0,
+            radio_episode_s: 0.0,
+            radio_cycle_s: 0.0,
             net_ms: 0.2,
             net_jitter_ms: 0.1,
             seconds: 600.0,
@@ -213,7 +220,8 @@ pub fn run(c: &ModelCfg) -> ModelReport {
                 break;
             }
             cap_k += 1;
-            if t_cap >= radio_until && rng.f64() < c.radio_gap_prob {
+            let radio_on = c.radio_cycle_s <= 0.0 || t_cap % c.radio_cycle_s < c.radio_episode_s;
+            if t_cap >= radio_until && rng.f64() < c.radio_gap_prob && radio_on {
                 radio_until = t_cap + rng.f64() * c.radio_gap_ms / 1000.0;
             }
             if t_cap < radio_until {
@@ -412,6 +420,16 @@ pub fn standard_models() -> Vec<ModelCfg> {
         c.spike_ms = 1.5;
         c
     };
+    // Radio trouble that comes and goes: 20 s of gaps (as +radio) every
+    // 5 minutes, quiet in between (night run N4, informational).
+    let episodes = |mut c: ModelCfg| {
+        c.name = format!("{} +radio-episodes", c.name);
+        c.radio_gap_prob = 1.0 / 667.0;
+        c.radio_gap_ms = 15.0;
+        c.radio_episode_s = 20.0;
+        c.radio_cycle_s = 300.0;
+        c
+    };
     let std10 = || ModelCfg::new("10 ms → 10 ms (standaard)", 480, 480, false);
     let pull = |mut c: ModelCfg| {
         c.name = format!("{} +engine", c.name);
@@ -427,6 +445,8 @@ pub fn standard_models() -> Vec<ModelCfg> {
         busy(pc1_to_pc2()),
         busy(pc2_to_pc1()),
         std10(),
+        episodes(pc1_to_pc2()),
+        episodes(pc2_to_pc1()),
     ]
 }
 

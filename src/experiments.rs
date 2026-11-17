@@ -23,6 +23,10 @@ pub struct Experiments {
     /// period. With unequal periods the 2 s trough history already sees
     /// every burst/render phase except a lattice step of gcd samples.
     pub lattice_reserve: bool,
+    /// Playout: headroom from the recent distribution of dips (largest of
+    /// the last 30 s, second-largest of the last 5 min) instead of
+    /// bump-on-underrun with a 1 ms / 5 min decay.
+    pub stat_headroom: bool,
 }
 
 /// UI description of one experiment.
@@ -49,6 +53,16 @@ pub const LIST: &[ExperimentInfo] = &[
             Risico: korte tikjes als de aanvoer onregelmatiger is dan het model denkt; de headroom vangt dat dan op.",
         get: |e| e.lattice_reserve,
         set: |e, v| e.lattice_reserve = v,
+    },
+    ExperimentInfo {
+        key: "stat_headroom",
+        label: "Statistische headroom",
+        description: "Jitterbuffer: de extra reserve na dips (draadloze mic, haperingen) volgt de dips van de \
+            laatste minuten: de grootste van de laatste 30 s of de op-één-na-grootste van de laatste 5 min. \
+            Eén losse dip kost dan geen uur extra vertraging meer. Risico: meer tikjes als grote dips \
+            zelden maar regelmatig komen (elke paar minuten).",
+        get: |e| e.stat_headroom,
+        set: |e, v| e.stat_headroom = v,
     },
 ];
 
