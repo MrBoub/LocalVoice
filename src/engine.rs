@@ -189,6 +189,8 @@ struct Shared {
     active: Mutex<Option<Arc<Active>>>,
     active_gen: AtomicU64,
     muted: AtomicBool,
+    /// Pending mute feedback tone: 0 none, 1 "muted" (low), 2 "unmuted" (high).
+    beep: AtomicU32,
     volume: AtomicU32,
     sensitivity: AtomicU32,
     remote_level: RemoteLevel,
@@ -290,6 +292,7 @@ impl Engine {
             active: Mutex::new(None),
             active_gen: AtomicU64::new(0),
             muted: AtomicBool::new(false),
+            beep: AtomicU32::new(0),
             volume: AtomicU32::new(f32_bits(cfg.volume)),
             sensitivity: AtomicU32::new(f32_bits(cfg.sensitivity)),
             remote_level: RemoteLevel::new(),
@@ -380,7 +383,13 @@ impl Engine {
     }
 
     pub fn set_muted(&self, muted: bool) {
-        self.shared.muted.store(muted, Ordering::Relaxed);
+        let was = self.shared.muted.swap(muted, Ordering::Relaxed);
+        if was != muted {
+            // Audible feedback (D21): the tray icon is invisible in fullscreen games.
+            self.shared
+                .beep
+                .store(if muted { 1 } else { 2 }, Ordering::Relaxed);
+        }
         self.shared.with_state(|s| s.muted = muted);
     }
     pub fn toggle_mute(&self) -> bool {
@@ -508,6 +517,7 @@ fn start_audio(
     let mut playout = Playout::new();
     let mut session = u64::MAX;
     let mut avg_fill = 0.0f32;
+    let mut beep = Beep::default();
     let render_cb = Box::new(move |out: &mut [i16], padding: u32, period: u32| {
         let render_period = period as usize;
         while let Ok(p) = ring.pop() {
@@ -534,6 +544,14 @@ fn start_audio(
             }
         }
         sh.remote_level.store(gate::rms(out));
+        // The local mute beep is mixed in after measuring the remote level,
+        // so it never counts as "the other person talking".
+        match sh.beep.swap(0, Ordering::Relaxed) {
+            1 => beep.start(440.0),
+            2 => beep.start(880.0),
+            _ => {}
+        }
+        beep.mix(out);
 
         let st = &sh.stats;
         let fill = playout.fill() as f32;
@@ -568,6 +586,41 @@ fn start_audio(
         s.render = Some(ren_info);
     });
     Ok(AudioIo { stop, threads })
+}
+
+/// Short sine with a smooth envelope, mixed into the local headset only.
+#[derive(Default)]
+struct Beep {
+    freq: f32,
+    pos: usize,
+    len: usize,
+}
+
+impl Beep {
+    const LEN: usize = SAMPLE_RATE as usize / 10; // 100 ms
+    const AMP: f32 = 3000.0; // about -21 dBFS
+
+    fn start(&mut self, freq: f32) {
+        self.freq = freq;
+        self.pos = 0;
+        self.len = Self::LEN;
+    }
+
+    fn mix(&mut self, out: &mut [i16]) {
+        for s in out.iter_mut() {
+            if self.pos >= self.len {
+                return;
+            }
+            let t = self.pos as f32 / SAMPLE_RATE as f32;
+            // sin² envelope: no click at start or end.
+            let env = (std::f32::consts::PI * self.pos as f32 / self.len as f32)
+                .sin()
+                .powi(2);
+            let v = Self::AMP * env * (std::f32::consts::TAU * self.freq * t).sin();
+            *s = (*s as f32 + v).clamp(-32768.0, 32767.0) as i16;
+            self.pos += 1;
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

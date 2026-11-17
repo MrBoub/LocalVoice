@@ -1,43 +1,37 @@
 //! Entry point. All logic lives in the `localvoice` library crate.
+//!
+//! In release builds this is a GUI-subsystem program (no console window for
+//! the tray app). The diagnostic modes attach to the console of the terminal
+//! they were started from.
 
-use localvoice::protocol;
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 const USAGE: &str = "\
 Gebruik:
-  LocalVoice --peer <ip>  Praat met de pc op <ip> (M2-test; start op beide pc's)
-                          --peer 127.0.0.1 = jezelf horen via het netwerkpad
-  LocalVoice --loopback   Microfoon -> eigen headset (M1-test)
-  LocalVoice --selftest   Zelftest met gesimuleerde geluidskaarten en netwerk
-                          (geen headset nodig; [--long] voor 60 s per scenario)
-  LocalVoice --version    Versie tonen";
+  LocalVoice                Tray-app (normaal gebruik)
+  LocalVoice --console      Zelfde engine zonder venster, statistieken in de terminal
+             [--pair]       ... en meteen koppelen (op beide pc's tegelijk starten)
+  LocalVoice --loopback     Microfoon -> eigen headset (latency-test)
+  LocalVoice --selftest     Zelftest: twee volledige engines met gesimuleerde
+             [--long]       geluidskaarten en netwerk (geen headset nodig)
+  LocalVoice --version";
 
 fn main() {
-    let version = env!("CARGO_PKG_VERSION");
     let args: Vec<String> = std::env::args().skip(1).collect();
-    match args.first().map(String::as_str).unwrap_or_default() {
-        "--version" | "-V" => println!("LocalVoice {version}"),
+    let has = |f: &str| args.iter().any(|a| a == f);
+    let mode = args.first().map(String::as_str).unwrap_or("");
+    if mode.starts_with("--") && mode != "--tray" {
+        platform::attach_console();
+    }
+    match mode {
+        "" | "--tray" => platform::tray(),
+        "--version" | "-V" => println!("LocalVoice {}", env!("CARGO_PKG_VERSION")),
+        "--selftest" => selftest(has("--long")),
         "--loopback" => platform::loopback(),
-        "--selftest" => selftest(args.iter().any(|a| a == "--long")),
-        "--peer" => match args
-            .get(1)
-            .and_then(|ip| ip.parse::<std::net::IpAddr>().ok())
-        {
-            Some(ip) => platform::session(std::net::SocketAddr::new(ip, protocol::PORT)),
-            None => {
-                eprintln!("--peer verwacht een IP-adres, bv. --peer 192.168.1.23\n\n{USAGE}");
-                std::process::exit(2);
-            }
-        },
+        "--console" => platform::console(has("--pair")),
         _ => {
-            println!("LocalVoice {version}");
-            println!(
-                "UDP-poort {}, {} Hz mono, frames van {} ms ({} samples)\n",
-                protocol::PORT,
-                protocol::SAMPLE_RATE,
-                protocol::FRAME_MS,
-                protocol::FRAME_SAMPLES
-            );
-            println!("{USAGE}");
+            println!("LocalVoice {}\n\n{USAGE}", env!("CARGO_PKG_VERSION"));
+            std::process::exit(2);
         }
     }
 }
@@ -45,16 +39,14 @@ fn main() {
 /// Runs the harness scenarios and exits non-zero if any fails.
 fn selftest(long: bool) {
     use localvoice::harness;
-    let scale = if long { 4.0 } else { 1.0 };
-    println!("LocalVoice zelftest: twee volledige sessies, gesimuleerde geluidskaarten, UDP via localhost\n");
+    let scale = if long { 5.0 } else { 1.0 };
+    println!("LocalVoice zelftest: twee volledige engines, gesimuleerde geluidskaarten, UDP via localhost\n");
     let mut failed = 0;
     for s in harness::standard_scenarios(scale) {
         match harness::run(&s) {
             Ok(r) => {
                 r.print();
-                if !r.passed() {
-                    failed += 1;
-                }
+                failed += usize::from(!r.passed());
             }
             Err(e) => {
                 println!("── {} : FOUT ({e})", s.name);
@@ -71,9 +63,18 @@ fn selftest(long: bool) {
 
 #[cfg(windows)]
 mod platform {
+    use std::io::BufRead;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    use localvoice::audio::backend::WasapiBackend;
+    use localvoice::config;
+    use localvoice::crypto::{DpapiKeyStore, Identity};
+    use localvoice::engine::{Engine, EngineConfig, PairingUi};
     use windows::core::BOOL;
-    use windows::Win32::System::Console::SetConsoleCtrlHandler;
+    use windows::Win32::System::Console::{
+        AttachConsole, SetConsoleCtrlHandler, ATTACH_PARENT_PROCESS,
+    };
 
     static STOP: AtomicBool = AtomicBool::new(false);
 
@@ -82,75 +83,132 @@ mod platform {
         BOOL::from(true)
     }
 
-    fn install_ctrl_c() {
+    pub fn attach_console() {
         unsafe {
+            let _ = AttachConsole(ATTACH_PARENT_PROCESS);
             let _ = SetConsoleCtrlHandler(Some(on_ctrl), true);
         }
     }
 
-    fn exit_on_err(r: Result<(), String>) {
-        if let Err(e) = r {
-            eprintln!("Fout: {e}");
-            std::process::exit(1);
+    fn fail(e: String) -> ! {
+        eprintln!("Fout: {e}");
+        std::process::exit(1);
+    }
+
+    pub fn tray() {
+        if let Err(e) = localvoice::app::run() {
+            fail(e);
         }
     }
 
     pub fn loopback() {
-        install_ctrl_c();
-        exit_on_err(localvoice::audio::loopback::run(&STOP));
+        if let Err(e) = localvoice::audio::loopback::run(&STOP) {
+            fail(e);
+        }
     }
 
-    pub fn session(peer: std::net::SocketAddr) {
-        use localvoice::audio::backend::WasapiBackend;
-        use localvoice::protocol::PORT;
-        use localvoice::session::{Session, SessionConfig};
-        use std::time::Duration;
-
-        install_ctrl_c();
-        let cfg = SessionConfig {
-            bind: ([0, 0, 0, 0], PORT).into(),
-            peer,
+    /// The engine with WASAPI devices and the real config/identity, without UI.
+    pub fn console(pair: bool) {
+        let path = config::default_path();
+        let mut cfg = config::load(&path);
+        let keystore = DpapiKeyStore::new(config::default_dir().join("identity.key"));
+        let identity =
+            Identity::load_or_generate(&keystore).unwrap_or_else(|e| fail(e.to_string()));
+        let paired = cfg.paired_peer.as_ref().and_then(|p| p.public_key());
+        let backend = WasapiBackend {
+            capture_device: cfg.capture_device.clone(),
+            render_device: cfg.render_device.clone(),
+            low_latency: cfg.low_latency_mode,
+            ..Default::default()
         };
-        let session = match Session::start(cfg, &WasapiBackend) {
-            Ok(s) => s,
-            Err(e) => {
-                eprintln!("Fout: {e}");
-                std::process::exit(1);
-            }
+        let engine_cfg = EngineConfig {
+            volume: cfg.volume,
+            sensitivity: cfg.sensitivity,
+            ..EngineConfig::app(paired)
         };
-        println!("{}", session.capture.describe("Microfoon"));
-        println!("{}", session.render.describe("Headset "));
-        println!("\nVerbinding met {peer} (UDP {PORT}). Ctrl+C om te stoppen.");
-        println!("latency = capture-periode ander + buffer (gem.) + render-wachtrij; excl. ADC/DAC (~1-3 ms)\n");
-        let (mut last_rx, mut last_tx) = (0, 0);
-        while !STOP.load(Ordering::Relaxed) && session.is_alive() {
-            std::thread::sleep(Duration::from_secs(1));
-            let s = session.snapshot();
-            let (rx, tx) = (s.received - last_rx, s.sent - last_tx);
-            (last_rx, last_tx) = (s.received, s.sent);
-            if rx == 0 {
-                println!(
-                    "verzonden {tx}/s, nog niets ontvangen van {} ...",
-                    peer.ip()
-                );
-            } else {
-                println!("{} | rx {rx}/s tx {tx}/s", s.line());
+        let engine = Engine::start(engine_cfg, identity, &backend).unwrap_or_else(|e| fail(e));
+        let st = engine.state();
+        for (label, info) in [("Microfoon", &st.capture), ("Headset  ", &st.render)] {
+            if let Some(i) = info {
+                println!("{}", i.describe(label));
+                if let Some(n) = &i.notice {
+                    println!("    ! {n}");
+                }
             }
         }
-        session.stop();
+        println!(
+            "\nDeze pc: {}   gekoppeld: {}",
+            engine.fingerprint,
+            if paired.is_some() { "ja" } else { "nee" }
+        );
+        if pair || paired.is_none() {
+            println!(
+                "Koppelen gestart: start op de andere pc ook `LocalVoice --console --pair` (60 s)."
+            );
+            engine.start_pairing();
+        }
+        println!("Ctrl+C om te stoppen.\n");
+
+        let mut asked = false;
+        while !STOP.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_secs(1));
+            let st = engine.state();
+            if let (PairingUi::Confirm { code, .. }, false) = (&st.pairing, asked) {
+                asked = true;
+                println!("\n>>> Koppelcode: {code:04}. Staat op de andere pc dezelfde code? [j/n]");
+                let mut line = String::new();
+                let _ = std::io::stdin().lock().read_line(&mut line);
+                engine.confirm_pairing(line.trim().eq_ignore_ascii_case("j"));
+            }
+            if st.pairing == PairingUi::Expired {
+                println!("Koppelen: tijd verstreken, andere pc niet gevonden.");
+                engine.confirm_pairing(false);
+            }
+            if st.paired_key != cfg.paired_peer.as_ref().and_then(|p| p.public_key()) {
+                cfg.paired_peer = st.paired_key.map(|k| config::PairedPeer {
+                    public_key_hex: config::encode_hex32(&k),
+                    display_name: "andere pc".into(),
+                });
+                match cfg.save(&path) {
+                    Ok(()) => println!("Koppeling opgeslagen in {}", path.display()),
+                    Err(e) => println!("Koppeling opslaan mislukt: {e}"),
+                }
+            }
+            let s = engine.snapshot();
+            let link = format!("{:?}", st.link);
+            if st.firewall_hint {
+                println!("[{link}] Andere pc niet gevonden: mogelijk blokkeert de firewall (netwerkprofiel 'Openbaar').");
+            } else if s.received == 0 {
+                println!("[{link}] zoeken / wachten op audio ...");
+            } else {
+                println!("[{link}] {}", s.line());
+            }
+            if !engine.audio_alive() {
+                println!("Audio-apparaat weggevallen, opnieuw openen ...");
+                backend.clear_error();
+                if let Err(e) = engine.restart_audio(&backend) {
+                    println!("  mislukt: {e}");
+                }
+            }
+        }
+        engine.stop();
     }
 }
 
 #[cfg(not(windows))]
 mod platform {
     fn unsupported() -> ! {
-        eprintln!("Audio werkt alleen op Windows (WASAPI).");
+        eprintln!("Deze modus werkt alleen op Windows. Op andere systemen: --selftest");
         std::process::exit(1);
+    }
+    pub fn attach_console() {}
+    pub fn tray() {
+        unsupported()
     }
     pub fn loopback() {
         unsupported()
     }
-    pub fn session(_: std::net::SocketAddr) {
+    pub fn console(_: bool) {
         unsupported()
     }
 }

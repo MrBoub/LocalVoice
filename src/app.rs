@@ -1,0 +1,326 @@
+//! The Windows tray app: glues the UI, the engine, the config file and the
+//! platform pieces together.
+//!
+//! ```text
+//! main thread    : ui::run_ui (tray, hotkey, settings window)
+//!                    │ UiCommand            ▲ UiSnapshot / EngineEvent
+//!                    ▼                      │
+//! control thread : this module's loop (10 Hz) ── Engine (net + audio threads)
+//!                  + device/power watchers, audio restart, firewall, autostart
+//! ```
+//!
+//! The control thread is the only place that touches the engine's
+//! non-realtime API; the UI never blocks on it.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use crate::audio::backend::{DeviceEntry, WasapiBackend};
+use crate::audio::wasapi::ComGuard;
+use crate::config::{self, encode_hex32, PairedPeer};
+use crate::crypto::{fingerprint, DpapiKeyStore, Identity};
+use crate::engine::{Engine, EngineConfig, EngineState, PairingUi};
+use crate::link::LinkStatus;
+use crate::platform::device_notify::DeviceWatcher;
+use crate::platform::instance::{notify_existing, SingleInstance};
+use crate::platform::power::{SystemEvent, SystemWatcher};
+use crate::platform::{autostart, firewall};
+use crate::protocol::Fingerprint;
+use crate::ui_model::{
+    engine_link, AudioDevice, EngineEvent, EngineSide, EngineStats, EngineStatus, PairingPrompt,
+    PairingState, UiCommand, UiSnapshot,
+};
+
+/// Wait this long after the last power/IP event before reconnecting.
+const NETWORK_DEBOUNCE: Duration = Duration::from_millis(500);
+/// Reopen audio devices at most this often (spec: max 1x per second).
+const AUDIO_RETRY: Duration = Duration::from_secs(1);
+
+fn devices(list: Vec<DeviceEntry>) -> Vec<AudioDevice> {
+    list.into_iter()
+        .map(|d| AudioDevice::new(d.id, d.name))
+        .collect()
+}
+
+fn peer_name(fp: Option<Fingerprint>) -> String {
+    fp.map(|f| format!("PC {}", &f.to_string()[..6]))
+        .unwrap_or_else(|| "andere pc".into())
+}
+
+/// Entry point for the tray app. Returns when the user chooses "Afsluiten".
+pub fn run() -> Result<(), String> {
+    let _instance = match SingleInstance::acquire() {
+        Ok(i) => i,
+        Err(_) => {
+            // Already running: bring that one to the front and leave.
+            notify_existing();
+            return Ok(());
+        }
+    };
+
+    let config_path = config::default_path();
+    let cfg = config::load(&config_path);
+    if cfg.start_with_windows {
+        let _ = autostart::refresh();
+    }
+    let keystore = DpapiKeyStore::new(config::default_dir().join("identity.key"));
+    let identity =
+        Identity::load_or_generate(&keystore).map_err(|e| format!("sleutel laden mislukt: {e}"))?;
+
+    let backend = WasapiBackend {
+        capture_device: cfg.capture_device.clone(),
+        render_device: cfg.render_device.clone(),
+        low_latency: cfg.low_latency_mode,
+        ..Default::default()
+    };
+    let paired = cfg.paired_peer.as_ref().and_then(|p| p.public_key());
+    let engine_cfg = EngineConfig {
+        volume: cfg.volume,
+        sensitivity: cfg.sensitivity,
+        ..EngineConfig::app(paired)
+    };
+    let engine = Engine::start(engine_cfg, identity, &backend)?;
+
+    let (capture, render) = WasapiBackend::list_devices();
+    let initial = UiSnapshot {
+        capture_devices: devices(capture),
+        render_devices: devices(render),
+        ..UiSnapshot::default()
+    };
+    let (link, side) = engine_link(initial);
+
+    let quit = Arc::new(AtomicBool::new(false));
+    let control = {
+        let quit = quit.clone();
+        thread::Builder::new()
+            .name("control".into())
+            .spawn(move || Control::new(engine, backend, side, paired).run(&quit))
+            .map_err(|e| e.to_string())?
+    };
+
+    let ui_result = crate::ui::run_ui(link, config_path);
+    quit.store(true, Ordering::Relaxed);
+    let _ = control.join();
+    ui_result.map_err(|e| format!("{e:?}"))
+}
+
+struct Control {
+    engine: Engine,
+    backend: WasapiBackend,
+    side: EngineSide,
+    last_paired: Option<[u8; 32]>,
+    last_audio_try: Instant,
+    network_event_at: Option<Instant>,
+}
+
+impl Control {
+    fn new(
+        engine: Engine,
+        backend: WasapiBackend,
+        side: EngineSide,
+        paired: Option<[u8; 32]>,
+    ) -> Self {
+        Control {
+            engine,
+            backend,
+            side,
+            last_paired: paired,
+            last_audio_try: Instant::now(),
+            network_event_at: None,
+        }
+    }
+
+    fn run(mut self, quit: &AtomicBool) {
+        // COM for the device watcher callbacks registered from this thread.
+        let _com = ComGuard::new();
+        let watcher = DeviceWatcher::new(|_| {}).ok();
+        let device_gen = watcher.as_ref().map(|d| d.generation_handle());
+        let mut seen_gen = device_gen.as_ref().map_or(0, |g| g.load(Ordering::Relaxed));
+        let (sys_tx, sys_rx) = mpsc::channel::<SystemEvent>();
+        let _system = SystemWatcher::with_channel(sys_tx).ok();
+
+        while !quit.load(Ordering::Relaxed) {
+            while let Ok(cmd) = self.side.commands.try_recv() {
+                if matches!(cmd, UiCommand::Quit) {
+                    quit.store(true, Ordering::Relaxed);
+                    break;
+                }
+                self.on_command(cmd);
+            }
+
+            // Sleep/resume and IP changes come in bursts: debounce.
+            while let Ok(ev) = sys_rx.try_recv() {
+                if !matches!(ev, SystemEvent::Suspending) {
+                    self.network_event_at = Some(Instant::now());
+                }
+            }
+            if self
+                .network_event_at
+                .is_some_and(|t| t.elapsed() >= NETWORK_DEBOUNCE)
+            {
+                self.network_event_at = None;
+                self.engine.network_changed();
+            }
+
+            // Default device changed, or a stream died (unplugged headset).
+            let gen = device_gen.as_ref().map_or(0, |g| g.load(Ordering::Relaxed));
+            let device_changed = gen != seen_gen;
+            if (device_changed || !self.engine.audio_alive())
+                && self.last_audio_try.elapsed() >= AUDIO_RETRY
+            {
+                seen_gen = gen;
+                self.restart_audio();
+                let (c, r) = WasapiBackend::list_devices();
+                self.side.update(|s| {
+                    s.capture_devices = devices(c);
+                    s.render_devices = devices(r);
+                });
+            }
+
+            self.publish();
+            thread::sleep(Duration::from_millis(100));
+        }
+        self.engine.stop();
+    }
+
+    fn restart_audio(&mut self) {
+        self.last_audio_try = Instant::now();
+        self.backend.clear_error();
+        match self.engine.restart_audio(&self.backend) {
+            Ok(()) => {
+                let st = self.engine.state();
+                let notice = [
+                    st.capture.and_then(|i| i.notice),
+                    st.render.and_then(|i| i.notice),
+                ]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>();
+                self.engine
+                    .set_notice((!notice.is_empty()).then(|| notice.join(" ")));
+            }
+            Err(e) => self.engine.set_notice(Some(format!("Audio-apparaat: {e}"))),
+        }
+    }
+
+    fn on_command(&mut self, cmd: UiCommand) {
+        match cmd {
+            UiCommand::ToggleMute => {
+                self.engine.toggle_mute();
+            }
+            UiCommand::SetVolume(v) => self.engine.set_volume(v),
+            UiCommand::SetSensitivity(s) => self.engine.set_sensitivity(s),
+            UiCommand::SetDevices { capture, render } => {
+                self.backend.capture_device = capture;
+                self.backend.render_device = render;
+                self.restart_audio();
+            }
+            UiCommand::SetLowLatency(on) => {
+                self.backend.low_latency = on;
+                self.restart_audio();
+            }
+            UiCommand::StartPairing => self.engine.start_pairing(),
+            UiCommand::ConfirmPairing(ok) => self.engine.confirm_pairing(ok),
+            UiCommand::ForgetPairing => self.engine.forget_pairing(),
+            UiCommand::SetAutostart(on) => {
+                let r = if on {
+                    autostart::enable()
+                } else {
+                    autostart::disable()
+                };
+                if let Err(e) = r {
+                    self.side.emit(EngineEvent::Notice(format!(
+                        "Autostart instellen mislukt: {e}"
+                    )));
+                }
+            }
+            UiCommand::AddFirewallRule => {
+                // Blocks until the UAC prompt is answered: run it off-thread.
+                let events = self.side.event_sender();
+                thread::spawn(move || {
+                    let msg = match firewall::add_firewall_rule_elevated(None) {
+                        firewall::FirewallOutcome::Added => {
+                            "Firewall-regel toegevoegd.".to_string()
+                        }
+                        firewall::FirewallOutcome::Cancelled => {
+                            "Firewall-regel niet toegevoegd (geannuleerd).".to_string()
+                        }
+                        firewall::FirewallOutcome::Failed(e) => {
+                            format!("Firewall-regel toevoegen mislukt: {e}")
+                        }
+                    };
+                    let _ = events.send(EngineEvent::Notice(msg));
+                });
+            }
+            UiCommand::Quit => {}
+        }
+    }
+
+    /// Copies engine state into the UI snapshot and emits one-shot events.
+    fn publish(&mut self) {
+        let st: EngineState = self.engine.state();
+        let snap = self.engine.snapshot();
+
+        if st.paired_key != self.last_paired {
+            self.last_paired = st.paired_key;
+            if let Some(key) = st.paired_key {
+                let name = peer_name(Some(Fingerprint(fingerprint(&key))));
+                self.side.emit(EngineEvent::Paired(PairedPeer {
+                    public_key_hex: encode_hex32(&key),
+                    display_name: name,
+                }));
+            }
+        }
+
+        let status = match (&st.notice, st.link) {
+            (_, LinkStatus::Connected) => {
+                EngineStatus::connected(peer_name(st.peer), snap.latency_ms(), st.muted)
+            }
+            (Some(n), _) => EngineStatus::Problem(n.clone()),
+            _ => EngineStatus::Searching,
+        };
+        let pairing = match &st.pairing {
+            PairingUi::Idle => PairingState::Idle,
+            PairingUi::Searching => PairingState::Waiting { seconds_left: 60 },
+            PairingUi::Confirm { code, fingerprint } => PairingState::Confirm(PairingPrompt {
+                code: *code,
+                peer_name: peer_name(Some(*fingerprint)),
+            }),
+            PairingUi::Expired => {
+                PairingState::Failed("Tijd verstreken: de andere pc is niet gevonden.".into())
+            }
+            PairingUi::Failed(e) => PairingState::Failed(e.clone()),
+        };
+        let stats = EngineStats {
+            latency_ms: snap.latency_ms(),
+            buffer_ms: snap.avg_fill_ms,
+            trough_ms: snap.trough_ms,
+            target_ms: snap.target_ms,
+            clock_ppm: snap.ppm,
+            effective_ppm: snap.effective_ppm,
+            capture_period_ms: st.capture.as_ref().map_or(0.0, |i| i.period_ms()),
+            render_period_ms: st.render.as_ref().map_or(0.0, |i| i.period_ms()),
+            peer_capture_period_ms: snap.remote_period_ms,
+            packets_received: snap.received,
+            packets_lost: snap.concealed,
+            packets_late: snap.late,
+            underruns: snap.underruns,
+            skipped_frames: snap.skipped,
+            gate_open: snap.gate_open,
+            exclusive_mode: st
+                .capture
+                .as_ref()
+                .is_some_and(|i| i.low_latency && i.period_frames == i.buffer_frames),
+            ..EngineStats::default()
+        };
+        self.side.update(|s| {
+            s.status = status;
+            s.muted = st.muted;
+            s.stats = stats;
+            s.pairing = pairing;
+            s.firewall_suspected = st.firewall_hint;
+        });
+    }
+}

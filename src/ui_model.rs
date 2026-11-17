@@ -378,6 +378,11 @@ impl EngineSide {
         lock(&self.state).clone()
     }
 
+    /// A sender for events, for worker threads (e.g. the firewall prompt).
+    pub fn event_sender(&self) -> Sender<EngineEvent> {
+        self.events.clone()
+    }
+
     /// Queue a one-shot event for the UI.
     pub fn emit(&self, event: EngineEvent) {
         let _ = self.events.send(event);
