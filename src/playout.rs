@@ -233,6 +233,13 @@ impl Default for Playout {
     }
 }
 
+fn gcd(mut a: usize, mut b: usize) -> usize {
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    a
+}
+
 #[inline]
 fn hermite(h: &[f32; 4], t: f32) -> f32 {
     // Catmull-Rom between h[1] and h[2].
@@ -309,10 +316,23 @@ impl Playout {
     /// dry. The queue margin is measured: an exclusive-mode device always
     /// asks for exactly one period and needs none.
     pub fn target(&self) -> usize {
-        JITTER_RESERVE
-            + self.queue_margin()
-            + self.remote_period.min(self.render_period)
-            + self.headroom as usize
+        JITTER_RESERVE + self.queue_margin() + self.crossing_reserve() + self.headroom as usize
+    }
+
+    /// The part of the target that covers a render event and a sender burst
+    /// swapping order: the smaller of the two periods. Experiment
+    /// `lattice_reserve`: only gcd(remote, render) samples. With unequal
+    /// periods, the burst/render phases visited within one cycle of
+    /// lcm(periods) form a lattice with spacing gcd(periods); the 2 s
+    /// trough history sees the worst lattice point, and clock drift can
+    /// only move the true worst phase up to one lattice step away from it.
+    /// Equal periods (or one a multiple of the other): gcd = min, unchanged.
+    fn crossing_reserve(&self) -> usize {
+        if self.experiments.lattice_reserve {
+            gcd(self.remote_period, self.render_period)
+        } else {
+            self.remote_period.min(self.render_period)
+        }
     }
 
     /// Largest recent render request above one render period (≤ `SAFETY`).
@@ -632,9 +652,34 @@ mod tests {
         exclusive: bool,
         seconds: f64,
     ) -> SimResult {
+        simulate_exp(
+            drift_ppm,
+            burst,
+            jitter_ms,
+            loss,
+            render_period,
+            exclusive,
+            seconds,
+            Default::default(),
+        )
+    }
+
+    /// [`simulate_dev`] with experiment toggles (night run, N4).
+    #[allow(clippy::too_many_arguments)]
+    fn simulate_exp(
+        drift_ppm: f64,
+        burst: usize,
+        jitter_ms: f64,
+        loss: f64,
+        render_period: usize,
+        exclusive: bool,
+        seconds: f64,
+        experiments: crate::experiments::Experiments,
+    ) -> SimResult {
         let rate = SAMPLE_RATE as f64;
         let mut rng = Lcg(12345);
         let mut p = Playout::new();
+        p.set_experiments(experiments);
         p.set_render_period(render_period);
         let mut out = vec![0i16; render_period * 2];
 
@@ -860,5 +905,64 @@ mod tests {
     fn bursty_sender_smooth_receiver() {
         let r = simulate(50.0, 480, 0.5, 0.0, 128, 600.0);
         check("+50 ppm, 10 ms -> 2.67 ms", &r, 50.0);
+    }
+
+    // --- N4 software experiments ---
+
+    fn exp(f: impl Fn(&mut crate::experiments::Experiments)) -> crate::experiments::Experiments {
+        let mut e = crate::experiments::Experiments::default();
+        f(&mut e);
+        e
+    }
+
+    #[test]
+    fn gcd_works() {
+        assert_eq!(gcd(144, 480), 48);
+        assert_eq!(gcd(480, 144), 48);
+        assert_eq!(gcd(144, 144), 144);
+        assert_eq!(gcd(240, 128), 16);
+        assert_eq!(gcd(447, 480), 3);
+    }
+
+    #[test]
+    fn lattice_reserve_only_changes_unequal_periods() {
+        let on = exp(|e| e.lattice_reserve = true);
+        for (remote, render, want) in [
+            (144, 480, 48),
+            (144, 144, 144),
+            (96, 480, 96),
+            (480, 128, 32),
+        ] {
+            let mut p = Playout::new();
+            p.set_experiments(on);
+            p.set_render_period(render);
+            p.push(0, remote, &[0; FRAME_SAMPLES]);
+            let mut off = Playout::new();
+            off.set_render_period(render);
+            off.push(0, remote, &[0; FRAME_SAMPLES]);
+            assert_eq!(p.crossing_reserve(), want, "{remote} -> {render}");
+            assert_eq!(off.crossing_reserve(), remote.min(render));
+        }
+    }
+
+    #[test]
+    fn three_hours_lattice_reserve_unequal_periods() {
+        let on = exp(|e| e.lattice_reserve = true);
+        // The user's PC1 -> PC2 (3 ms mic -> 10 ms shared), both drift signs.
+        let r = simulate_exp(-40.0, 144, 1.0, 0.0, 480, false, THREE_HOURS, on);
+        check("lattice: -40 ppm, 3 ms -> 10 ms shared", &r, -40.0);
+        let r = simulate_exp(40.0, 144, 1.0, 0.0, 480, false, THREE_HOURS, on);
+        check("lattice: +40 ppm, 3 ms -> 10 ms shared", &r, 40.0);
+        // Small lattice steps (gcd 16 and 32 samples), slow and fast drift.
+        let r = simulate_exp(-200.0, 240, 1.0, 0.0, 128, false, THREE_HOURS, on);
+        check("lattice: -200 ppm, 5 ms -> 2.67 ms", &r, -200.0);
+        let r = simulate_exp(15.0, 480, 0.5, 0.0, 128, false, THREE_HOURS, on);
+        check("lattice: +15 ppm, 10 ms -> 2.67 ms", &r, 15.0);
+        // 10 ms mic -> 3 ms exclusive headset.
+        let r = simulate_exp(-30.0, 480, 1.0, 0.0, 144, true, THREE_HOURS, on);
+        check("lattice: -30 ppm, 10 ms -> 3 ms exclusive", &r, -30.0);
+        // Equal periods: identical to the default behaviour.
+        let r = simulate_exp(20.0, 480, 0.5, 0.0, 480, false, THREE_HOURS, on);
+        check("lattice: +20 ppm, 10 ms -> 10 ms", &r, 20.0);
     }
 }

@@ -313,6 +313,9 @@ impl Engine {
         backend: &dyn AudioBackend,
         experiments: crate::experiments::Experiments,
     ) -> Result<Engine, String> {
+        // Debug hook (night run): LOCALVOICE_EXPERIMENTS switches experiments
+        // on for reproducible before/after self-test runs. Unset: no-op.
+        let experiments = experiments.with_env_overrides();
         let socket = UdpSocket::bind(cfg.bind)
             .map_err(|e| format!("kan UDP-poort {} niet openen: {e}", cfg.bind))?;
         let _ = socket.set_broadcast(true);

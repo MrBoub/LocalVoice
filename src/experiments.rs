@@ -17,10 +17,12 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Experiments {
-    /// Placeholder so the table is never empty in the UI code paths; has no
-    /// effect. (Real experiments are added by the night run.)
-    #[serde(skip)]
-    _reserved: (),
+    // --- N4 software ---
+    /// Playout: the crossing reserve in the buffer target is
+    /// gcd(remote capture period, render period) instead of the smaller
+    /// period. With unequal periods the 2 s trough history already sees
+    /// every burst/render phase except a lattice step of gcd samples.
+    pub lattice_reserve: bool,
 }
 
 /// UI description of one experiment.
@@ -36,7 +38,19 @@ pub struct ExperimentInfo {
 }
 
 /// All experiments, in display order.
-pub const LIST: &[ExperimentInfo] = &[];
+pub const LIST: &[ExperimentInfo] = &[
+    // --- N4 software ---
+    ExperimentInfo {
+        key: "lattice_reserve",
+        label: "Kleinere kruisreserve bij ongelijke periodes",
+        description: "Jitterbuffer: bij ongelijke mic- en koptelefoonperiodes (bijv. 3 ms mic → 10 ms koptelefoon) \
+            houdt de buffer geen hele mic-periode extra reserve aan, maar alleen de ggd van beide periodes \
+            (1 ms bij 3 ↔ 10 ms). Model: ~2 ms minder in de richting PC1→PC2. Geen effect bij gelijke periodes. \
+            Risico: korte tikjes als de aanvoer onregelmatiger is dan het model denkt; de headroom vangt dat dan op.",
+        get: |e| e.lattice_reserve,
+        set: |e, v| e.lattice_reserve = v,
+    },
+];
 
 impl Experiments {
     /// "key=aan, key2=uit" — for the log and "Statistieken kopiëren".
@@ -48,6 +62,39 @@ impl Experiments {
             .map(|e| format!("{}={}", e.key, if (e.get)(self) { "aan" } else { "uit" }))
             .collect::<Vec<_>>()
             .join(", ")
+    }
+
+    /// Switches on the experiments named in `LOCALVOICE_EXPERIMENTS`
+    /// (comma-separated keys, or `all`), on top of `self`. A debug hook for
+    /// reproducible before/after runs of the latency model and the
+    /// self-test harness; unknown keys are reported on stderr. Unset or
+    /// empty: `self` unchanged.
+    pub fn with_env_overrides(mut self) -> Self {
+        let Ok(list) = std::env::var("LOCALVOICE_EXPERIMENTS") else {
+            return self;
+        };
+        self.apply_list(&list);
+        self
+    }
+
+    /// Switches on every experiment in a comma-separated key list (`all`
+    /// = every experiment). Returns the keys that are not known.
+    pub fn apply_list(&mut self, list: &str) -> Vec<String> {
+        let mut unknown = Vec::new();
+        for key in list.split(',').map(str::trim).filter(|k| !k.is_empty()) {
+            let mut found = false;
+            for info in LIST {
+                if key == "all" || key == info.key {
+                    (info.set)(self, true);
+                    found = true;
+                }
+            }
+            if !found {
+                eprintln!("LOCALVOICE_EXPERIMENTS: onbekend experiment '{key}'");
+                unknown.push(key.to_string());
+            }
+        }
+        unknown
     }
 
     /// True if any experiment is switched on.
@@ -84,6 +131,22 @@ mod tests {
             let back: Experiments = toml::from_str(&text).unwrap();
             assert_eq!(back, e);
         }
+    }
+
+    #[test]
+    fn key_list_switches_experiments_on() {
+        let mut e = Experiments::default();
+        assert!(e.apply_list("").is_empty());
+        assert_eq!(e, Experiments::default());
+        let mut all = Experiments::default();
+        assert!(all.apply_list("all").is_empty());
+        for info in LIST {
+            assert!((info.get)(&all), "{}", info.key);
+            let mut one = Experiments::default();
+            assert!(one.apply_list(&format!(" {} ,", info.key)).is_empty());
+            assert!((info.get)(&one));
+        }
+        assert_eq!(e.apply_list("no_such_thing"), vec!["no_such_thing"]);
     }
 
     #[test]

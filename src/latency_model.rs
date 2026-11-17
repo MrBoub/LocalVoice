@@ -58,6 +58,8 @@ pub struct ModelCfg {
     pub seconds: f64,
     pub warmup_s: f64,
     pub seed: u64,
+    /// Experiment toggles for the receiver's playout (night run, N4).
+    pub experiments: crate::experiments::Experiments,
 }
 
 impl ModelCfg {
@@ -81,6 +83,7 @@ impl ModelCfg {
             seconds: 600.0,
             warmup_s: 30.0,
             seed: 1,
+            experiments: Default::default(),
         }
     }
 }
@@ -181,6 +184,7 @@ pub fn run(c: &ModelCfg) -> ModelReport {
 
     // --- receiver
     let mut p = Playout::new();
+    p.set_experiments(c.experiments);
     p.set_render_period(c.render_period);
     let mut queue = RenderQueue::new();
     let mut out = vec![0i16; c.render_period * 4];
