@@ -26,7 +26,7 @@ pub(crate) const ID_QUIT: &str = "quit";
 pub(crate) struct TrayView {
     pub colour: TrayColour,
     pub tooltip: String,
-    /// "● Verbonden met PC-NAAM (24 ms)"
+    /// "● Verbonden met PC-NAAM (24 ms + headsets)"
     pub status: String,
     /// "Dempen\tCtrl+Alt+M"
     pub mute_text: String,

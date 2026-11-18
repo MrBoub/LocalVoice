@@ -563,6 +563,16 @@ impl Gate {
         pow_to_db(self.level)
     }
 
+    /// Current open threshold (noise floor or bleed criterion, whichever is
+    /// higher), dBFS; -100 before the first frame.
+    pub fn threshold_db(&self) -> f32 {
+        if self.open_thr.is_finite() {
+            pow_to_db(self.open_thr)
+        } else {
+            -100.0
+        }
+    }
+
     /// Learned ratio between the partner's voice in our mic and the level
     /// played to us, dB.
     pub fn bleed_ratio_db(&self) -> f32 {

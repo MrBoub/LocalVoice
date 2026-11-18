@@ -22,15 +22,15 @@ use crate::audio::wasapi::ComGuard;
 use crate::audio::wasapi::Direction;
 use crate::config::{self, encode_hex32, PairedPeer};
 use crate::crypto::{fingerprint, DpapiKeyStore, Identity};
-use crate::engine::{Engine, EngineConfig, EngineState, PairingUi};
+use crate::engine::{Engine, EngineConfig, EngineState, Meter, PairingUi};
 use crate::link::LinkStatus;
 use crate::measure;
 use crate::platform::device_notify::{DeviceEvent, DeviceWatcher};
 use crate::platform::instance::{notify_existing, SingleInstance};
 use crate::platform::power::{SystemEvent, SystemWatcher};
 use crate::platform::{autostart, firewall};
-use crate::protocol::Fingerprint;
-use crate::remote::{self, RemoteDevices, RemoteMsg, RemoteState, RemoteStats};
+use crate::protocol::{Fingerprint, PROTOCOL_VERSION};
+use crate::remote::{self, RemoteDevices, RemoteLevels, RemoteMsg, RemoteState, RemoteStats};
 use crate::ui_model::{
     engine_link, AudioDevice, EngineEvent, EngineSide, EngineStats, EngineStatus, PairingPrompt,
     PairingState, RemoteView, RoundTripView, UiCommand, UiSnapshot,
@@ -88,12 +88,17 @@ pub fn run() -> Result<(), String> {
     let _ = crate::logfile::init(&config::default_dir().join("localvoice.log"));
     crate::logfile::line(format!(
         "LocalVoice {} gestart (lage latency: {}, gekoppeld: {})",
-        env!("CARGO_PKG_VERSION"),
+        crate::VERSION,
         if cfg.low_latency_mode { "aan" } else { "uit" },
         if paired.is_some() { "ja" } else { "nee" },
     ));
     crate::logfile::line(format!("Experimenten: {}", cfg.experiments.summary()));
+    match crate::platform::throttling::disable_power_throttling() {
+        Ok(msg) => crate::logfile::line(msg),
+        Err(e) => crate::logfile::line(e),
+    }
     let engine = Engine::start_with(engine_cfg, identity, &backend, cfg.experiments)?;
+    engine.set_high_pass(cfg.high_pass);
     log_devices(&engine.state());
 
     let (capture, render) = WasapiBackend::list_devices();
@@ -102,6 +107,7 @@ pub fn run() -> Result<(), String> {
         volume: cfg.volume,
         sensitivity: cfg.sensitivity,
         low_latency: cfg.low_latency_mode,
+        high_pass: cfg.high_pass,
     };
     let lists = (capture.clone(), render.clone());
     let initial = UiSnapshot {
@@ -124,6 +130,20 @@ pub fn run() -> Result<(), String> {
     quit.store(true, Ordering::Relaxed);
     let _ = control.join();
     ui_result.map_err(|e| format!("{e:?}"))
+}
+
+/// Status text when a LocalVoice with another protocol version is heard.
+fn version_mismatch_text(theirs: u8) -> String {
+    let which = if theirs < PROTOCOL_VERSION {
+        "een oudere"
+    } else {
+        "een nieuwere"
+    };
+    format!(
+        "Andere pc heeft {which} versie van LocalVoice en kan niet verbinden. \
+         Zet op beide pc's dezelfde versie (deze: {}).",
+        crate::VERSION
+    )
 }
 
 /// Logs which devices the engine actually opened.
@@ -172,6 +192,16 @@ struct Control {
     measure_id: u32,
     /// Last state shown, to log "Meting bezig" on/off once.
     measuring_here: bool,
+    /// Latest level-meter reading (taken once per tick in `publish`).
+    meter: Meter,
+    /// The other PC shows our level meter until then (`WatchLevels`).
+    levels_wanted_until: Option<Instant>,
+    /// Its level meter, and when it arrived.
+    remote_levels: Option<(RemoteLevels, Instant)>,
+    /// When we last asked the other PC for its levels.
+    watch_sent_at: Option<Instant>,
+    /// Logged "other protocol version" state.
+    version_mismatch: Option<u8>,
 }
 
 /// The settings the other PC can see and change (M9).
@@ -180,7 +210,13 @@ struct LocalSettings {
     volume: f32,
     sensitivity: f32,
     low_latency: bool,
+    high_pass: bool,
 }
+
+/// The other PC's fast levels count as current for this long.
+const REMOTE_LEVELS_FRESH: Duration = Duration::from_secs(1);
+/// Ask the other PC for its levels at most this often.
+const WATCH_EVERY: Duration = Duration::from_secs(1);
 
 const REMOTE_STATE_EVERY: Duration = Duration::from_secs(1);
 const REMOTE_DEVICES_EVERY: Duration = Duration::from_secs(15);
@@ -203,6 +239,11 @@ impl Control {
             initiator: None,
             measure_id: 0,
             measuring_here: false,
+            meter: Meter::default(),
+            levels_wanted_until: None,
+            remote_levels: None,
+            watch_sent_at: None,
+            version_mismatch: None,
             engine,
             watched: Watched::default(),
             last_link: None,
@@ -340,6 +381,8 @@ impl Control {
         if st.link != LinkStatus::Connected {
             while self.engine.poll_control().is_some() {}
             self.devices_sent_at = None;
+            self.levels_wanted_until = None;
+            self.remote_levels = None;
             if self.remote.take().is_some() {
                 self.side.update(|s| s.remote = None);
             }
@@ -380,9 +423,26 @@ impl Control {
                         ));
                     }
                 }
+                RemoteMsg::WatchLevels => {
+                    self.levels_wanted_until = Some(Instant::now() + remote::WATCH_LEVELS_FOR)
+                }
+                RemoteMsg::Levels { levels } => self.remote_levels = Some((levels, Instant::now())),
                 RemoteMsg::MeasureStart { .. }
                 | RemoteMsg::MeasureReply { .. }
                 | RemoteMsg::MeasureStop { .. } => {}
+            }
+        }
+        // The other PC shows our level meter: one reading per tick (10 Hz).
+        if self.levels_wanted_until.is_some_and(|t| Instant::now() < t) {
+            let m = self.meter;
+            let levels = RemoteLevels {
+                level_db: m.level_db,
+                threshold_db: m.threshold_db,
+                floor_db: m.floor_db,
+                open: m.open,
+            };
+            if let Some(body) = remote::encode(&RemoteMsg::Levels { levels }) {
+                self.engine.send_control(body);
             }
         }
         if self.last_state_sent.elapsed() >= REMOTE_STATE_EVERY {
@@ -398,9 +458,10 @@ impl Control {
                 render_device: self.backend.render_device.clone(),
                 stats: RemoteStats {
                     latency_ms: snap.latency_ms(),
-                    gate_open: snap.gate_open,
-                    mic_db: snap.gate_level_db,
-                    floor_db: snap.gate_floor_db,
+                    gate_open: self.meter.open,
+                    mic_db: self.meter.level_db,
+                    floor_db: self.meter.floor_db,
+                    threshold_db: self.meter.threshold_db,
                     underruns: snap.underruns,
                     loss_percent: if total > 0 {
                         snap.concealed as f32 * 100.0 / total as f32
@@ -416,6 +477,8 @@ impl Control {
                 },
                 experiments: self.engine.experiments().summary(),
                 measuring: self.engine.remote_measure_active(),
+                version: crate::VERSION.to_string(),
+                high_pass: self.local.high_pass,
             };
             if let Some(body) = remote::encode(&RemoteMsg::State { state }) {
                 self.engine.send_control(body);
@@ -435,6 +498,13 @@ impl Control {
             if let Some(body) = remote::encode(&RemoteMsg::Devices { devices }) {
                 self.engine.send_control(body);
             }
+        }
+        let fresh = self
+            .remote_levels
+            .filter(|(_, at)| at.elapsed() < REMOTE_LEVELS_FRESH)
+            .map(|(l, _)| l);
+        if let Some(r) = self.remote.as_mut() {
+            r.levels = fresh;
         }
         let view = self.remote.clone();
         self.side.update(|s| s.remote = view);
@@ -595,6 +665,23 @@ impl Control {
                 self.restart_audio();
             }
             UiCommand::MeasureRoundTrip => self.start_measurement(),
+            UiCommand::SetHighPass(on) => {
+                crate::logfile::line(format!("Bromfilter: {}", if on { "aan" } else { "uit" }));
+                self.local.high_pass = on;
+                self.engine.set_high_pass(on);
+            }
+            UiCommand::WatchRemoteLevels => {
+                if self.engine.state().link == LinkStatus::Connected
+                    && self
+                        .watch_sent_at
+                        .is_none_or(|t| t.elapsed() >= WATCH_EVERY)
+                {
+                    self.watch_sent_at = Some(Instant::now());
+                    if let Some(body) = remote::encode(&RemoteMsg::WatchLevels) {
+                        self.engine.send_control(body);
+                    }
+                }
+            }
             UiCommand::Remote(change) => {
                 crate::logfile::line(format!("Wijziging naar andere pc: {change:?}"));
                 if let Some(body) = remote::encode(&RemoteMsg::Set { change }) {
@@ -678,7 +765,17 @@ impl Control {
     fn publish(&mut self) {
         let st: EngineState = self.engine.state();
         let snap = self.engine.snapshot();
+        self.meter = self.engine.take_meter();
         self.log_changes(&st, &snap);
+        let mismatch = self.engine.version_mismatch();
+        if mismatch != self.version_mismatch {
+            self.version_mismatch = mismatch;
+            if let Some(v) = mismatch {
+                crate::logfile::line(format!(
+                    "Andere LocalVoice-versie gehoord (protocol {v}, deze pc {PROTOCOL_VERSION})"
+                ));
+            }
+        }
         let measuring_here = self.engine.remote_measure_active();
         if measuring_here != self.measuring_here {
             self.measuring_here = measuring_here;
@@ -700,11 +797,13 @@ impl Control {
             }
         }
 
-        let status = match (&st.notice, st.link) {
-            (_, LinkStatus::Connected) => {
+        let status = match (&st.notice, st.link, mismatch) {
+            (_, LinkStatus::Connected, _) => {
                 EngineStatus::connected(peer_name(st.peer), snap.latency_ms(), st.muted)
             }
-            (Some(n), _) => EngineStatus::Problem(n.clone()),
+            // Can never connect: say so instead of "searching" forever.
+            (_, _, Some(v)) => EngineStatus::Problem(version_mismatch_text(v)),
+            (Some(n), _, _) => EngineStatus::Problem(n.clone()),
             _ => EngineStatus::Searching,
         };
         let pairing = match &st.pairing {
@@ -734,9 +833,10 @@ impl Control {
             packets_late: snap.late,
             underruns: snap.underruns,
             skipped_frames: snap.skipped,
-            gate_open: snap.gate_open,
-            noise_floor_db: snap.gate_floor_db,
-            mic_level_db: snap.gate_level_db,
+            gate_open: self.meter.open,
+            noise_floor_db: self.meter.floor_db,
+            mic_level_db: self.meter.level_db,
+            gate_threshold_db: self.meter.threshold_db,
             headroom_ms: snap.headroom_ms,
             stalled_frames: snap.stalled,
             exclusive_mode: st

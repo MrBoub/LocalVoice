@@ -334,6 +334,10 @@ impl Shell {
                 self.edit_config(|c| c.low_latency_mode = on);
                 self.send(UiCommand::SetLowLatency(on));
             }
+            RemoteSet::HighPass { on } => {
+                self.edit_config(|c| c.high_pass = on);
+                self.send(UiCommand::SetHighPass(on));
+            }
         }
         self.notice = Some((
             "Instelling gewijzigd door de andere pc.".into(),

@@ -77,6 +77,9 @@ pub struct Config {
     pub allow_remote_control: bool,
     /// Experiment toggles (`[experiments]`), all off by default.
     pub experiments: crate::experiments::Experiments,
+    /// "Bromfilter": high-pass the microphone at ~90 Hz (on by default;
+    /// files from older versions get it too).
+    pub high_pass: bool,
 }
 
 impl Default for Config {
@@ -92,6 +95,7 @@ impl Default for Config {
             paired_peer: None,
             allow_remote_control: true,
             experiments: Default::default(),
+            high_pass: true,
         }
     }
 }
@@ -574,6 +578,7 @@ mod tests {
             }),
             allow_remote_control: false,
             experiments: Default::default(),
+            high_pass: false,
         }
     }
 
@@ -610,6 +615,10 @@ mod tests {
         let (c, _) = Config::from_toml("volume = 0.5\nunknown_future_key = 3\n").unwrap();
         assert_eq!(c.volume, 0.5);
         assert_eq!(c.hotkey, DEFAULT_HOTKEY);
+        // A file from before the "Bromfilter" setting gets it switched on.
+        assert!(c.high_pass);
+        let (c, _) = Config::from_toml("high_pass = false\n").unwrap();
+        assert!(!c.high_pass);
     }
 
     #[test]

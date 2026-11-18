@@ -32,6 +32,21 @@ pub struct RemoteStats {
     pub exclusive: bool,
     pub capture_period_ms: f32,
     pub render_period_ms: f32,
+    /// Gate open threshold, dBFS (absent from older versions).
+    #[serde(default)]
+    pub threshold_db: f32,
+}
+
+/// Fast level-meter reading, sent ~10x per second while the other PC shows
+/// its "Andere pc" section (see [`RemoteMsg::WatchLevels`]). dBFS (RMS).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct RemoteLevels {
+    /// Peak mic level since the previous reading.
+    pub level_db: f32,
+    pub threshold_db: f32,
+    pub floor_db: f32,
+    /// The gate was open at some moment since the previous reading.
+    pub open: bool,
 }
 
 /// Settings + statistics of the other PC.
@@ -52,6 +67,12 @@ pub struct RemoteState {
     /// That PC is being measured right now ("Meting bezig").
     #[serde(default)]
     pub measuring: bool,
+    /// `localvoice::VERSION` of that PC; empty = a version without this field.
+    #[serde(default)]
+    pub version: String,
+    /// "Bromfilter" on.
+    #[serde(default)]
+    pub high_pass: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -81,6 +102,9 @@ pub enum RemoteSet {
         render: Option<String>,
     },
     LowLatency {
+        on: bool,
+    },
+    HighPass {
         on: bool,
     },
 }
@@ -114,7 +138,16 @@ pub enum RemoteMsg {
     MeasureStop {
         id: u32,
     },
+    /// "Send me your level meter for the next [`WATCH_LEVELS_FOR`]": the
+    /// sender shows the "Andere pc" section. Repeated about every second.
+    WatchLevels,
+    Levels {
+        levels: RemoteLevels,
+    },
 }
+
+/// How long one [`RemoteMsg::WatchLevels`] keeps the levels coming.
+pub const WATCH_LEVELS_FOR: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// Longest gate opening a [`RemoteMsg::MeasureStart`] can ask for.
 pub const MAX_MEASURE_MS: u32 = 10_000;
@@ -179,6 +212,15 @@ pub fn decode(body: &[u8]) -> Option<RemoteMsg> {
     if let RemoteMsg::MeasureStart { duration_ms, .. } = &mut msg {
         *duration_ms = (*duration_ms).min(MAX_MEASURE_MS);
     }
+    if let RemoteMsg::Levels { levels } = &mut msg {
+        for v in [
+            &mut levels.level_db,
+            &mut levels.threshold_db,
+            &mut levels.floor_db,
+        ] {
+            *v = finite(*v, -100.0).clamp(-100.0, 0.0);
+        }
+    }
     Some(msg)
 }
 
@@ -217,6 +259,8 @@ mod tests {
                 },
                 experiments: "fase_jitter=aan".into(),
                 measuring: true,
+                version: "0.1.0+abc1234".into(),
+                high_pass: true,
             },
         });
         roundtrip(RemoteMsg::Devices {
@@ -250,6 +294,18 @@ mod tests {
             accepted: false,
         });
         roundtrip(RemoteMsg::MeasureStop { id: 7 });
+        roundtrip(RemoteMsg::Set {
+            change: RemoteSet::HighPass { on: true },
+        });
+        roundtrip(RemoteMsg::WatchLevels);
+        roundtrip(RemoteMsg::Levels {
+            levels: RemoteLevels {
+                level_db: -42.5,
+                threshold_db: -50.0,
+                floor_db: -61.0,
+                open: true,
+            },
+        });
     }
 
     #[test]
@@ -269,7 +325,17 @@ mod tests {
         .unwrap();
         old = old
             .lines()
-            .filter(|l| !l.starts_with("experiments") && !l.starts_with("measuring"))
+            .filter(|l| {
+                ![
+                    "experiments",
+                    "measuring",
+                    "version",
+                    "high_pass",
+                    "threshold_db",
+                ]
+                .iter()
+                .any(|k| l.starts_with(k))
+            })
             .collect::<Vec<_>>()
             .join("\n");
         assert!(matches!(
@@ -300,6 +366,21 @@ mod tests {
     #[test]
     fn hostile_input_is_rejected_or_clamped() {
         assert_eq!(decode(b"\xff\xfe garbage"), None);
+        let m = decode(
+            b"type = \"levels\"\n[levels]\nlevel_db = nan\nthreshold_db = 50.0\nfloor_db = -1e9\nopen = true\n",
+        )
+        .unwrap();
+        assert_eq!(
+            m,
+            RemoteMsg::Levels {
+                levels: RemoteLevels {
+                    level_db: -100.0,
+                    threshold_db: 0.0,
+                    floor_db: -100.0,
+                    open: true
+                }
+            }
+        );
         assert_eq!(decode(b"type = \"launch_missiles\""), None);
         assert_eq!(decode(&vec![b'a'; MAX_BODY + 1]), None);
         let m = decode(b"type = \"set\"\n[change]\nset = \"volume\"\nvalue = 99.0\n").unwrap();

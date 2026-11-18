@@ -67,7 +67,10 @@ impl EngineStatus {
 /// Numbers for the "Statistieken" panel. Plain values; 0 = unknown/none.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct EngineStats {
-    /// Estimated mouth-to-ear latency (one direction).
+    /// LocalVoice's own share of the delay, one direction: the other PC's
+    /// capture period + jitter buffer + render queue. Excludes both
+    /// headsets, wireless links and the Windows audio engine; the real
+    /// figure comes from "Rondetijd meten".
     pub latency_ms: f32,
     /// Average jitter-buffer fill.
     pub buffer_ms: f32,
@@ -98,8 +101,10 @@ pub struct EngineStats {
     pub gate_open: bool,
     /// Tracked noise floor of the mic, dBFS.
     pub noise_floor_db: f32,
-    /// Current mic level, dBFS.
+    /// Current mic level, dBFS (peak since the previous update).
     pub mic_level_db: f32,
+    /// Gate open threshold, dBFS (level meter marker).
+    pub gate_threshold_db: f32,
     /// Exclusive mode actually active (may differ from the setting after a
     /// fallback to shared mode).
     pub exclusive_mode: bool,
@@ -120,10 +125,7 @@ impl EngineStats {
     pub fn rows(&self) -> Vec<(&'static str, String)> {
         let yn = |b: bool| if b { "ja" } else { "nee" }.to_string();
         vec![
-            (
-                "Latency (mond tot oor)",
-                format!("{:.1} ms", self.latency_ms),
-            ),
+            (LATENCY_LABEL, format!("{:.1} ms", self.latency_ms)),
             ("Buffervulling", format!("{:.1} ms", self.buffer_ms)),
             (
                 "Dal / doel",
@@ -283,11 +285,28 @@ impl RoundTripView {
     }
 }
 
+/// Label of [`EngineStats::latency_ms`] (also used for the other PC).
+pub const LATENCY_LABEL: &str = "Vertraging netwerk + buffer";
+/// What that number leaves out (hover text / note under the statistics).
+pub const LATENCY_NOTE: &str = "Alleen het deel van LocalVoice zelf: netwerk en buffer. \
+     Headsets, draadloze verbinding en de Windows-geluidsengine komen er nog bij. \
+     De echte vertraging meet je met Rondetijd meten (bij Andere pc).";
+
 /// What we know about the other PC (M9).
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct RemoteView {
     pub state: crate::remote::RemoteState,
     pub devices: crate::remote::RemoteDevices,
+    /// Fast level meter of that PC (less than a second old), while this PC
+    /// asks for it (`UiCommand::WatchRemoteLevels`).
+    pub levels: Option<crate::remote::RemoteLevels>,
+}
+
+impl RemoteView {
+    /// That PC runs another LocalVoice build ("" = too old to say).
+    pub fn version_differs(&self) -> bool {
+        self.state.version != crate::VERSION
+    }
 }
 
 impl Default for UiSnapshot {
@@ -371,6 +390,11 @@ pub enum UiCommand {
     SetExperiments(crate::experiments::Experiments),
     /// "Rondetijd meten": measure the round trip via the other PC.
     MeasureRoundTrip,
+    /// "Bromfilter" (mic high-pass) on/off.
+    SetHighPass(bool),
+    /// The "Andere pc" section is visible: keep its level meter coming.
+    /// Sent about once a second while shown.
+    WatchRemoteLevels,
 }
 
 /// What the UI needs from the engine. Implemented by [`EngineLink`] (the
@@ -509,7 +533,9 @@ pub fn tray_colour(status: &EngineStatus) -> TrayColour {
     }
 }
 
-/// First line of the tray menu, e.g. "● Verbonden met PC-NAAM (24 ms)".
+/// First line of the tray menu, e.g. "● Verbonden met PC-NAAM (24 ms +
+/// headsets)": the number is only LocalVoice's own share (see
+/// [`LATENCY_NOTE`]).
 pub fn status_line(status: &EngineStatus, paired: bool) -> String {
     match status {
         EngineStatus::Searching if paired => "○ Zoekt naar de andere pc…".into(),
@@ -517,11 +543,11 @@ pub fn status_line(status: &EngineStatus, paired: bool) -> String {
         EngineStatus::Connected {
             peer_name,
             latency_ms,
-        } => format!("● Verbonden met {peer_name} ({latency_ms:.0} ms)"),
+        } => format!("● Verbonden met {peer_name} ({latency_ms:.0} ms + headsets)"),
         EngineStatus::Muted {
             peer_name,
             latency_ms,
-        } => format!("● Gedempt — verbonden met {peer_name} ({latency_ms:.0} ms)"),
+        } => format!("● Gedempt — verbonden met {peer_name} ({latency_ms:.0} ms + headsets)"),
         EngineStatus::Problem(msg) => format!("⚠ {msg}"),
     }
 }
@@ -732,7 +758,9 @@ impl MockSim {
             UiCommand::SetAllowRemote(_)
             | UiCommand::Remote(_)
             | UiCommand::SetExperiments(_)
-            | UiCommand::MeasureRoundTrip => {}
+            | UiCommand::MeasureRoundTrip
+            | UiCommand::SetHighPass(_)
+            | UiCommand::WatchRemoteLevels => {}
         }
     }
 
@@ -922,11 +950,11 @@ mod tests {
     fn status_lines() {
         assert_eq!(
             status_line(&EngineStatus::connected("PC-NAAM", 24.4, false), true),
-            "● Verbonden met PC-NAAM (24 ms)"
+            "● Verbonden met PC-NAAM (24 ms + headsets)"
         );
         assert_eq!(
             status_line(&EngineStatus::connected("PC-NAAM", 24.6, true), true),
-            "● Gedempt — verbonden met PC-NAAM (25 ms)"
+            "● Gedempt — verbonden met PC-NAAM (25 ms + headsets)"
         );
         assert!(status_line(&EngineStatus::Searching, true).contains("Zoekt"));
         assert!(status_line(&EngineStatus::Searching, false).contains("Niet gekoppeld"));
@@ -940,7 +968,7 @@ mod tests {
     #[test]
     fn tooltip_fits_windows_limit() {
         let t = tooltip(&EngineStatus::connected("PC", 3.0, false), true);
-        assert_eq!(t, "LocalVoice — Verbonden met PC (3 ms)");
+        assert_eq!(t, "LocalVoice — Verbonden met PC (3 ms + headsets)");
         let long = EngineStatus::Problem("é😀".repeat(100));
         let t = tooltip(&long, true);
         assert!(t.encode_utf16().count() <= TOOLTIP_MAX);

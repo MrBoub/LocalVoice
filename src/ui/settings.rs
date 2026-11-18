@@ -4,16 +4,27 @@
 use super::Shell;
 use crate::config::{Config, Hotkey, SENSITIVITY_DB_SPAN, VOLUME_MAX};
 use crate::ui_model::{
-    circle_rgba, status_line, tray_colour, AudioDevice, PairingState, RoundTripView, TrayColour,
-    UiCommand, MEASURING_HERE,
+    circle_rgba, status_line, tray_colour, AudioDevice, EngineStatus, PairingState, RoundTripView,
+    TrayColour, UiCommand, LATENCY_LABEL, LATENCY_NOTE, MEASURING_HERE,
 };
 use eframe::egui::{self, Color32, RichText};
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const WARN: Color32 = Color32::from_rgb(0xe0, 0x8a, 0x00);
-const LOW_LATENCY_WARNING: &str = "Discord kan je microfoon dan niet gebruiken.";
+const GATE_OPEN: Color32 = Color32::from_rgb(0x3c, 0xb3, 0x71);
+const LOW_LATENCY_WARNING: &str = "Exclusive mode: LocalVoice gebruikt microfoon en headset dan \
+     alleen. Discord kan je microfoon niet gebruiken en ander geluid op deze headset \
+     (game, Discord) valt weg. Werkt niet met elke headset.";
+const HIGH_PASS_HELP: &str = "Haalt laag gerommel onder de stem weg (ventilator, bureau, brom). \
+     Je stem blijft gelijk; het voorkomt ook dat dat geluid de microfoon openzet.";
+const METER_HELP: &str = "Groen: de microfoon staat open. Oranje streepje: de drempel, daarboven \
+     gaat de microfoon open (verschuif hem met Gevoeligheid). Grijs streepje: het \
+     achtergrondgeluid. Als de ander praat, schuift de drempel even omhoog zodat diens stem \
+     niet via jouw microfoon terugkomt.";
+/// Level meter range, dBFS.
+const METER_MIN_DB: f32 = -70.0;
 
 /// Edit state that is not a setting itself.
 pub(crate) struct Form {
@@ -24,6 +35,8 @@ pub(crate) struct Form {
     /// Slider values being dragged for the other PC (sent when released).
     remote_volume: Option<f32>,
     remote_sensitivity: Option<f32>,
+    /// Last time the "Andere pc" section asked for the other PC's levels.
+    watch_sent: Option<Instant>,
 }
 
 impl Form {
@@ -34,6 +47,7 @@ impl Form {
             confirm_forget: false,
             remote_volume: None,
             remote_sensitivity: None,
+            watch_sent: None,
         }
     }
 }
@@ -96,7 +110,10 @@ impl eframe::App for SettingsApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         }
-        ctx.request_repaint_after(Duration::from_millis(250));
+        // Faster while connected, so the level meter moves (10 Hz is what
+        // the engine publishes anyway).
+        let connected = matches!(sh.snapshot.status, EngineStatus::Connected { .. });
+        ctx.request_repaint_after(Duration::from_millis(if connected { 100 } else { 250 }));
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -184,6 +201,29 @@ fn draw(sh: &mut Shell, ui: &mut egui::Ui) {
             }
             ui.end_row();
 
+            ui.label("Microfoonniveau");
+            let st = &sh.snapshot.stats;
+            level_meter(
+                ui,
+                st.mic_level_db,
+                st.gate_threshold_db,
+                st.noise_floor_db,
+                st.gate_open,
+            );
+            ui.end_row();
+
+            ui.label("Bromfilter");
+            let mut hp = sh.config.high_pass;
+            if ui
+                .checkbox(&mut hp, "Laag gerommel weghalen")
+                .on_hover_text(HIGH_PASS_HELP)
+                .changed()
+            {
+                sh.edit_config(|c| c.high_pass = hp);
+                sh.send(UiCommand::SetHighPass(hp));
+            }
+            ui.end_row();
+
             ui.label("Microfoon");
             let current = sh.config.capture_device.clone();
             if let Some(new) = device_combo(ui, "mic", &current, &sh.snapshot.capture_devices) {
@@ -207,7 +247,7 @@ fn draw(sh: &mut Shell, ui: &mut egui::Ui) {
                     sh.edit_config(|c| c.low_latency_mode = on);
                     sh.send(UiCommand::SetLowLatency(on));
                 }
-                ui.add(egui::Label::new(RichText::new(LOW_LATENCY_WARNING).color(WARN)).wrap());
+                ui.add(egui::Label::new(RichText::new(LOW_LATENCY_WARNING).weak()).wrap());
             });
             ui.end_row();
 
@@ -246,11 +286,15 @@ fn draw(sh: &mut Shell, ui: &mut egui::Ui) {
                 .striped(true)
                 .show(ui, |ui| {
                     for (label, value) in sh.snapshot.stats.rows() {
-                        ui.label(label);
+                        let r = ui.label(label);
+                        if label == LATENCY_LABEL {
+                            r.on_hover_text(LATENCY_NOTE);
+                        }
                         ui.add(egui::Label::new(RichText::new(value).monospace()).wrap());
                         ui.end_row();
                     }
                 });
+            ui.add(egui::Label::new(RichText::new(LATENCY_NOTE).weak()).wrap());
             ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
                 if ui
@@ -277,6 +321,8 @@ fn draw(sh: &mut Shell, ui: &mut egui::Ui) {
     ui.add_space(12.0);
     ui.separator();
     forget_section(sh, ui);
+    ui.add_space(4.0);
+    ui.weak(format!("LocalVoice {}", crate::VERSION));
 }
 
 /// "Experimenten": night-run toggles, all off by default, local only.
@@ -320,6 +366,30 @@ fn remote_section(sh: &mut Shell, ui: &mut egui::Ui, remote: &crate::ui_model::R
     egui::CollapsingHeader::new("Andere pc")
         .default_open(true)
         .show(ui, |ui| {
+            // Shown: keep the other PC's level meter coming.
+            if sh
+                .form
+                .watch_sent
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(1))
+            {
+                sh.form.watch_sent = Some(Instant::now());
+                sh.send(UiCommand::WatchRemoteLevels);
+            }
+            if remote.version_differs() {
+                let theirs = if st.version.is_empty() {
+                    "een oudere versie".to_string()
+                } else {
+                    format!("versie {}", st.version)
+                };
+                ui.colored_label(
+                    WARN,
+                    format!(
+                        "De andere pc heeft {theirs}, deze pc {}. Zet op beide pc's dezelfde \
+                         versie, anders werken niet alle functies.",
+                        crate::VERSION
+                    ),
+                );
+            }
             if !st.allow_remote {
                 ui.colored_label(
                     WARN,
@@ -365,6 +435,31 @@ fn remote_section(sh: &mut Shell, ui: &mut egui::Ui, remote: &crate::ui_model::R
                         }
                         ui.end_row();
 
+                        ui.label("Microfoonniveau");
+                        let (level, thr, floor, open) = match &remote.levels {
+                            Some(l) => (l.level_db, l.threshold_db, l.floor_db, l.open),
+                            // Older version or not there yet: the 1 s numbers.
+                            None => (
+                                st.stats.mic_db,
+                                st.stats.threshold_db,
+                                st.stats.floor_db,
+                                st.stats.gate_open,
+                            ),
+                        };
+                        level_meter(ui, level, thr, floor, open);
+                        ui.end_row();
+
+                        ui.label("Bromfilter");
+                        let mut hp = st.high_pass;
+                        if ui
+                            .checkbox(&mut hp, "Laag gerommel weghalen")
+                            .on_hover_text(HIGH_PASS_HELP)
+                            .changed()
+                        {
+                            sh.send(UiCommand::Remote(RemoteSet::HighPass { on: hp }));
+                        }
+                        ui.end_row();
+
                         ui.label("Microfoon");
                         let caps = to_ui(&remote.devices.capture);
                         if let Some(new) = device_combo(ui, "r-mic", &st.capture_device, &caps) {
@@ -386,10 +481,15 @@ fn remote_section(sh: &mut Shell, ui: &mut egui::Ui, remote: &crate::ui_model::R
                         ui.end_row();
 
                         ui.label("Lage-latency modus");
-                        let mut on = st.low_latency;
-                        if ui.checkbox(&mut on, "Aan (exclusive mode)").changed() {
-                            sh.send(UiCommand::Remote(RemoteSet::LowLatency { on }));
-                        }
+                        ui.vertical(|ui| {
+                            let mut on = st.low_latency;
+                            if ui.checkbox(&mut on, "Aan (exclusive mode)").changed() {
+                                sh.send(UiCommand::Remote(RemoteSet::LowLatency { on }));
+                            }
+                            ui.add(
+                                egui::Label::new(RichText::new(LOW_LATENCY_WARNING).weak()).wrap(),
+                            );
+                        });
                         ui.end_row();
                     });
             });
@@ -403,11 +503,14 @@ fn remote_section(sh: &mut Shell, ui: &mut egui::Ui, remote: &crate::ui_model::R
                 .striped(true)
                 .show(ui, |ui| {
                     let mut row = |k: &str, v: String| {
-                        ui.label(k);
+                        let r = ui.label(k);
+                        if k == LATENCY_LABEL {
+                            r.on_hover_text(LATENCY_NOTE);
+                        }
                         ui.add(egui::Label::new(RichText::new(v).monospace()).wrap());
                         ui.end_row();
                     };
-                    row("Latency (mond tot oor)", format!("{:.1} ms", s.latency_ms));
+                    row(LATENCY_LABEL, format!("{:.1} ms", s.latency_ms));
                     row(
                         "Gate",
                         format!(
@@ -428,6 +531,14 @@ fn remote_section(sh: &mut Shell, ui: &mut egui::Ui, remote: &crate::ui_model::R
                     row(
                         "Underruns / verlies",
                         format!("{} / {:.2} %", s.underruns, s.loss_percent),
+                    );
+                    row(
+                        "Versie",
+                        if st.version.is_empty() {
+                            "onbekend (oudere versie)".into()
+                        } else {
+                            st.version.clone()
+                        },
                     );
                 });
         });
@@ -479,6 +590,47 @@ fn round_trip_group(sh: &mut Shell, ui: &mut egui::Ui, allowed: bool) {
     });
 }
 
+/// Horizontal level meter: bar = mic level (green while the gate is open),
+/// orange tick = open threshold, grey tick = noise floor. dBFS.
+fn level_meter(ui: &mut egui::Ui, level_db: f32, threshold_db: f32, floor_db: f32, open: bool) {
+    ui.horizontal(|ui| {
+        let width = (ui.available_width() - 70.0).clamp(120.0, 280.0);
+        let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, 14.0), egui::Sense::hover());
+        let x = |db: f32| {
+            let t = if db.is_finite() {
+                ((db - METER_MIN_DB) / -METER_MIN_DB).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            rect.left() + rect.width() * t
+        };
+        let painter = ui.painter_at(rect);
+        let visuals = ui.visuals();
+        painter.rect_filled(rect, 3.0, visuals.extreme_bg_color);
+        let fill = if open {
+            GATE_OPEN
+        } else {
+            visuals.widgets.inactive.bg_fill
+        };
+        let bar = egui::Rect::from_min_max(rect.min, egui::pos2(x(level_db), rect.max.y));
+        painter.rect_filled(bar, 3.0, fill);
+        let weak = visuals.weak_text_color();
+        if floor_db > METER_MIN_DB {
+            painter.vline(x(floor_db), rect.y_range().shrink(3.0), (1.5, weak));
+        }
+        if threshold_db > METER_MIN_DB {
+            painter.vline(x(threshold_db), rect.y_range(), (2.5, WARN));
+        }
+        resp.on_hover_text(METER_HELP);
+        let text = if level_db.is_finite() && level_db > -99.0 {
+            format!("{level_db:.0} dB")
+        } else {
+            "–".into()
+        };
+        ui.label(RichText::new(text).monospace().small());
+    });
+}
+
 /// Plain-text copy of the statistics panel plus the settings that matter.
 fn stats_text(sh: &Shell) -> String {
     let device = |id: &Option<String>, list: &[AudioDevice]| match id {
@@ -490,19 +642,28 @@ fn stats_text(sh: &Shell) -> String {
     };
     let c = &sh.config;
     let mut out = format!(
-        "LocalVoice {} - statistieken\nStatus: {}\nMicrofoon: {}\nUitvoer: {}\nLage-latency modus: {}\nVolume {:.0} %, gevoeligheid {:+.0} dB\n",
-        env!("CARGO_PKG_VERSION"),
+        "LocalVoice {} - statistieken\nStatus: {}\nMicrofoon: {}\nUitvoer: {}\nLage-latency modus: {}\nVolume {:.0} %, gevoeligheid {:+.0} dB, bromfilter {}\n",
+        crate::VERSION,
         status_line(&sh.snapshot.status, c.paired_peer.is_some()),
         device(&c.capture_device, &sh.snapshot.capture_devices),
         device(&c.render_device, &sh.snapshot.render_devices),
         if c.low_latency_mode { "aan" } else { "uit" },
         c.volume * 100.0,
         c.sensitivity * SENSITIVITY_DB_SPAN,
+        if c.high_pass { "aan" } else { "uit" },
     );
     for (label, value) in sh.snapshot.stats.rows() {
         out.push_str(&format!("{label}: {value}\n"));
     }
     out.push_str(&format!("Experimenten: {}\n", c.experiments.summary()));
+    if let Some(r) = &sh.snapshot.remote {
+        let v = if r.state.version.is_empty() {
+            "onbekend (oudere versie)"
+        } else {
+            r.state.version.as_str()
+        };
+        out.push_str(&format!("Versie andere pc: {v}\n"));
+    }
     if let RoundTripView::Done { report, .. } = &sh.snapshot.round_trip {
         out.push_str(report);
         out.push('\n');

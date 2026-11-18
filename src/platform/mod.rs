@@ -14,3 +14,5 @@ pub mod firewall;
 #[cfg(windows)]
 pub mod instance;
 pub mod power;
+#[cfg(windows)]
+pub mod throttling;

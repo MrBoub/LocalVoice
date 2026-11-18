@@ -38,11 +38,14 @@ use crate::gate::{self, Gate, GateState, RemoteLevel};
 use crate::link::{Action, Link, LinkConfig, LinkStatus};
 use crate::playout::{Playout, RenderQueue};
 use crate::protocol::{
-    decode_audio_plain, encode_audio_plain, Beacon, Fingerprint, Frame, Header, PacketType,
-    AUDIO_PLAIN_LEN, BEACON_PACKET_LEN, CONTROL_KEEPALIVE, CONTROL_MAGIC, CONTROL_PLAIN_LEN,
-    FRAME_SAMPLES, HEADER_LEN, MAX_CONTROL_LEN, PORT, SAMPLE_RATE,
+    decode_audio_plain, encode_audio_plain, foreign_beacon_version, Beacon, Fingerprint, Frame,
+    Header, PacketType, AUDIO_PLAIN_LEN, BEACON_PACKET_LEN, CONTROL_KEEPALIVE, CONTROL_MAGIC,
+    CONTROL_PLAIN_LEN, FRAME_SAMPLES, HEADER_LEN, MAX_CONTROL_LEN, PORT, SAMPLE_RATE,
 };
 use crate::roundtrip::StreamClock;
+
+/// Corner frequency of the "Bromfilter" (mic high-pass).
+const HIGH_PASS_HZ: f32 = 90.0;
 
 /// Largest datagram we ever send or accept.
 const MAX_PACKET: usize = HEADER_LEN + AUDIO_PLAIN_LEN + TAG_LEN;
@@ -157,6 +160,29 @@ impl Snapshot {
     }
 }
 
+/// Offset that makes dBFS values positive for [`Shared::meter_peak`].
+const METER_OFFSET_DB: f32 = 120.0;
+
+/// One level-meter reading, see [`Engine::take_meter`]. dBFS (RMS).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Meter {
+    pub level_db: f32,
+    pub open: bool,
+    pub threshold_db: f32,
+    pub floor_db: f32,
+}
+
+impl Default for Meter {
+    fn default() -> Self {
+        Meter {
+            level_db: -100.0,
+            open: false,
+            threshold_db: -100.0,
+            floor_db: -100.0,
+        }
+    }
+}
+
 /// The session the audio threads should use right now.
 struct Active {
     transport: Arc<Transport>,
@@ -213,6 +239,19 @@ struct Shared {
     /// Gate noise floor / mic level in dBFS, as f32 bits.
     gate_floor_db: AtomicU32,
     gate_level_db: AtomicU32,
+    /// Current gate open threshold, dBFS as f32 bits (level meter marker).
+    gate_threshold_db: AtomicU32,
+    /// Level meter: highest mic level since the last [`Engine::take_meter`],
+    /// as `(dBFS + 120) * 100` (0 = nothing yet), and whether the gate was
+    /// open at any moment in that time.
+    meter_peak: AtomicU32,
+    meter_open_seen: AtomicBool,
+    /// "Bromfilter": high-pass the mic before the gate.
+    high_pass: AtomicBool,
+    /// Last beacon from a LocalVoice with another protocol version: that
+    /// version (0 = never) and when (ns since `epoch`).
+    foreign_version: AtomicU32,
+    foreign_version_ns: AtomicU64,
     state: Mutex<EngineState>,
     stats: Stats,
     /// Control messages received from the peer, for the app to poll.
@@ -465,6 +504,12 @@ impl Engine {
             }),
             gate_floor_db: AtomicU32::new(f32_bits(-90.0)),
             gate_level_db: AtomicU32::new(f32_bits(-90.0)),
+            gate_threshold_db: AtomicU32::new(f32_bits(-90.0)),
+            meter_peak: AtomicU32::new(0),
+            meter_open_seen: AtomicBool::new(false),
+            high_pass: AtomicBool::new(false),
+            foreign_version: AtomicU32::new(0),
+            foreign_version_ns: AtomicU64::new(0),
             state: Mutex::new(EngineState {
                 link: LinkStatus::Searching,
                 peer: None,
@@ -613,6 +658,39 @@ impl Engine {
             .sensitivity
             .store(f32_bits(s.clamp(-1.0, 1.0)), Ordering::Relaxed);
     }
+    /// "Bromfilter": high-pass the mic (~90 Hz) before the gate.
+    pub fn set_high_pass(&self, on: bool) {
+        self.shared.high_pass.store(on, Ordering::Relaxed);
+    }
+
+    /// Level meter reading since the previous call (peak level, whether the
+    /// gate opened, current threshold and noise floor). Meant for one
+    /// reader: the app's control thread.
+    pub fn take_meter(&self) -> Meter {
+        let sh = &self.shared;
+        let peak = sh.meter_peak.swap(0, Ordering::Relaxed);
+        let open = sh.meter_open_seen.swap(false, Ordering::Relaxed);
+        let db = |a: &AtomicU32| f32::from_bits(a.load(Ordering::Relaxed));
+        Meter {
+            level_db: if peak == 0 {
+                db(&sh.gate_level_db)
+            } else {
+                peak as f32 / 100.0 - METER_OFFSET_DB
+            },
+            open: open || sh.gate_open.load(Ordering::Relaxed),
+            threshold_db: db(&sh.gate_threshold_db),
+            floor_db: db(&sh.gate_floor_db),
+        }
+    }
+
+    /// A LocalVoice with another protocol version was heard in the last
+    /// 10 s: its version. Such a PC can never connect to this one.
+    pub fn version_mismatch(&self) -> Option<u8> {
+        let v = self.shared.foreign_version.load(Ordering::Relaxed);
+        let at = self.shared.foreign_version_ns.load(Ordering::Relaxed);
+        (v != 0 && self.now_ns().saturating_sub(at) < 10_000_000_000).then_some(v as u8)
+    }
+
     pub fn set_notice(&self, notice: Option<String>) {
         self.shared.with_state(|s| s.notice = notice);
     }
@@ -800,6 +878,8 @@ fn start_audio(
     // Round-trip timestamps: capture sample counter -> time (see roundtrip.rs).
     let mut clock = StreamClock::default();
     let mut counter = 0u64;
+    let mut hp = crate::filter::HighPass::new(HIGH_PASS_HZ, SAMPLE_RATE);
+    let mut hp_on = false;
     let capture_cb = Box::new(move |mut mono: &[i16], period: u32| {
         let period = period.min(u16::MAX as u32) as u16;
         let now = sh.epoch.elapsed();
@@ -821,6 +901,17 @@ fn start_audio(
                 continue;
             }
             filled = 0;
+            // "Bromfilter" before the gate, so rumble and fan noise neither
+            // reach the other PC nor keep the gate open.
+            if sh.high_pass.load(Ordering::Relaxed) {
+                if !hp_on {
+                    hp.reset();
+                    hp_on = true;
+                }
+                hp.process(&mut frame);
+            } else {
+                hp_on = false;
+            }
             // The gate lives in `Shared` so what it learned (noise floor,
             // bleed ratio) survives audio restarts. Only this thread locks it
             // (the previous capture thread has stopped; the control thread
@@ -834,8 +925,15 @@ fn start_audio(
             sh.gate_open.store(gate.is_open(), Ordering::Relaxed);
             sh.gate_floor_db
                 .store(f32_bits(gate.floor_db()), Ordering::Relaxed);
-            sh.gate_level_db
-                .store(f32_bits(gate.level_db()), Ordering::Relaxed);
+            let level = gate.level_db();
+            sh.gate_level_db.store(f32_bits(level), Ordering::Relaxed);
+            sh.gate_threshold_db
+                .store(f32_bits(gate.threshold_db()), Ordering::Relaxed);
+            let code = ((level + METER_OFFSET_DB).max(0.01) * 100.0) as u32;
+            sh.meter_peak.fetch_max(code, Ordering::Relaxed);
+            if gate.is_open() {
+                sh.meter_open_seen.store(true, Ordering::Relaxed);
+            }
             drop(slot);
             if sh.muted.load(Ordering::Relaxed) {
                 frame.fill(0);
@@ -1100,6 +1198,9 @@ impl NetThread {
         #[cfg(windows)]
         let _mmcss = crate::audio::wasapi::MmcssGuard::pro_audio();
         let mut buf = [0u8; 2048];
+        // The receive timeout only changes when the next link deadline
+        // does: skip the setsockopt syscall otherwise (1000+ packets/s).
+        let mut timeout = Duration::ZERO;
         while !self.shared.stop.load(Ordering::Relaxed) {
             while let Ok(cmd) = self.cmds.try_recv() {
                 self.on_cmd(cmd);
@@ -1110,12 +1211,14 @@ impl NetThread {
                 .next_deadline()
                 .saturating_sub(now)
                 .clamp(Duration::from_millis(1), Duration::from_millis(20));
-            let _ = self.socket.set_read_timeout(Some(wait));
+            // Round up to whole milliseconds (the socket's resolution), so a
+            // deadline that moves by microseconds does not count as a change.
+            let wait = Duration::from_millis(wait.as_micros().div_ceil(1000) as u64);
+            if wait != timeout && self.socket.set_read_timeout(Some(wait)).is_ok() {
+                timeout = wait;
+            }
             match self.socket.recv_from(&mut buf) {
-                Ok((n, from)) => {
-                    let pkt = buf[..n].to_vec();
-                    self.on_datagram(&pkt, from);
-                }
+                Ok((n, from)) => self.on_datagram(&buf[..n], from),
                 Err(e)
                     if matches!(
                         e.kind(),
@@ -1247,6 +1350,12 @@ impl NetThread {
     fn on_datagram(&mut self, pkt: &[u8], from: SocketAddr) {
         let now = self.now();
         let Ok((header, payload)) = Header::parse(pkt) else {
+            if let Some(v) = foreign_beacon_version(pkt) {
+                let sh = &self.shared;
+                sh.foreign_version.store(v as u32, Ordering::Relaxed);
+                sh.foreign_version_ns
+                    .store(sh.epoch.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
             return;
         };
         match header.kind {

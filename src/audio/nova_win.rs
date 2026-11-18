@@ -844,7 +844,7 @@ unsafe fn diagnose_inner(dir: Direction, device: &IMMDevice, out: &mut Vec<Strin
     let f = facts(device);
     out.push(format!(
         "=== apparaatrapport (LocalVoice {}) ===",
-        env!("CARGO_PKG_VERSION")
+        crate::VERSION
     ));
     out.push(format!(
         "endpoint \"{}\", adapter \"{}\", id {}",
