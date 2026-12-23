@@ -13,6 +13,7 @@ pub mod device_notify;
 pub mod firewall;
 #[cfg(windows)]
 pub mod instance;
+pub mod net;
 pub mod power;
 #[cfg(windows)]
 pub mod throttling;

@@ -27,6 +27,7 @@ use crate::link::LinkStatus;
 use crate::measure;
 use crate::platform::device_notify::{DeviceEvent, DeviceWatcher};
 use crate::platform::instance::{notify_existing, SingleInstance};
+use crate::platform::net::beacon_targets;
 use crate::platform::power::{SystemEvent, SystemWatcher};
 use crate::platform::{autostart, firewall};
 use crate::protocol::{Fingerprint, PROTOCOL_VERSION};
@@ -99,6 +100,7 @@ pub fn run() -> Result<(), String> {
     }
     let engine = Engine::start_with(engine_cfg, identity, &backend, cfg.experiments)?;
     engine.set_high_pass(cfg.high_pass);
+    engine.set_beacon_targets(beacon_targets());
     log_devices(&engine.state());
 
     let (capture, render) = WasapiBackend::list_devices();
@@ -311,6 +313,7 @@ impl Control {
                 .is_some_and(|t| t.elapsed() >= NETWORK_DEBOUNCE)
             {
                 self.network_event_at = None;
+                self.engine.set_beacon_targets(beacon_targets());
                 self.engine.network_changed();
             }
 
