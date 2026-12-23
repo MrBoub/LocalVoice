@@ -10,59 +10,14 @@ recommended order are already built on `claude/nightly-2026-11-18`:
 - level meter (local and other PC);
 - "Bromfilter".
 
+Built in the night run of 23 December 2026:
+- U4 (three pages), I1 (orange only for warnings) and I3 (window height);
+- U6 (record the hotkey) and U7 (name of the default device);
+- I2 (icon, version info and manifest, written by `build.rs`).
+
 This file holds what is still open, in the suggested order. IDs match the scan report.
 
 ## Open
-
-### U4 — Split the window into "Basis" and "Geavanceerd"
-**Problem:** one long page holds:
-- pairing;
-- 9 settings, including meter and filter;
-- 11 experiments;
-- "Andere pc" with its own statistics;
-- statistics;
-- forget.
-
-That is too much for the person who only wants to talk.
-
-**Proposal:** two tabs, or a "Geavanceerd" header that is collapsed by default.
-- **Basis:** status, pairing, volume, sensitivity + meter, Bromfilter, microphone, output, hotkey, remote control, version.
-- **Geavanceerd:** low-latency mode, experiments, statistics, the round-trip measurement, the other PC's statistics, forget pairing.
-
-**Acceptance:** at 100 % scaling, Basis fits in 540×600 without scrolling.
-
-### I1 — Use the orange warning colour only for real warnings
-**Problem:** `WARN` is also used for these, which are no warning:
-- the experiments explanation;
-- the round-trip tip;
-- the "Koppeling vergeten?" confirmation;
-- notices such as "Statistieken gekopieerd".
-
-The low-latency note is already weak text.
-
-**Proposal:** three styles:
-- weak for explanation;
-- normal for confirmations;
-- orange only for "something is wrong or you need to act".
-
-### I2 — Manifest and icon in the exe
-**Problem:** there is no application manifest and no resource file.
-- The process is not DPI aware until eframe opens a window. The tray icon is therefore made at 16 px and is probably blurry at 125–150 % (`ui/tray.rs::icon_size`).
-- The exe has a generic icon in Explorer and no version info.
-
-**Proposal:** a `build.rs` step with `embed-resource` or `winresource` (dependency rules: pinned, permissive licence, ≥ 14 days old) containing:
-- a manifest with `PerMonitorV2` DPI awareness, `supportedOS` Windows 10/11 and Common Controls v6;
-- an `.ico` generated from `circle_rgba`;
-- `VERSIONINFO` with `crate::VERSION`.
-
-Alternative without a crate: call `SetProcessDpiAwarenessContext(PER_MONITOR_AWARE_V2)` before the tray icon is created.
-
-### I3 — Window taller than the screen at 150 %
-**Problem:** the window is 760 logical px. At 150 % on 1080p that is 1140 px, more than the screen.
-
-**Proposal:**
-- choose the start height from the monitor's work area, e.g. `min(760, 0.85 × work area)`;
-- or make the window smaller once U4 is done.
 
 ### I4 — Experiment labels and version
 **Problem:** the experiment labels are jargon ("Kleinere kruisreserve bij ongelijke periodes"). The version is now shown at the bottom of the window.
@@ -70,16 +25,6 @@ Alternative without a crate: call `SetProcessDpiAwarenessContext(PER_MONITOR_AWA
 **Proposal:**
 - one sentence per experiment saying what you might hear or notice;
 - move the technical description to the hover text.
-
-### U6 — Record the hotkey by pressing it
-**Problem:** you have to type the hotkey as text and click "Toepassen".
-
-**Proposal:** a "Wijzigen…" button that captures the next key combination (egui `InputState::events` with modifiers), checks it against `Hotkey` and registers it right away. Esc cancels.
-
-### U7 — Name the device behind "Windows-standaard"
-**Problem:** you cannot see which device the Windows default is.
-
-**Proposal:** show "Windows-standaard (Arctis Nova 5)". `StreamInfo` already knows the opened device; the name can come along from `list_devices` (default flag).
 
 ### U8 — "Hoor jezelf" test button
 **Problem:** testing your mic or the gate is only possible with the other person present or via `--loopback` in the CLI.
