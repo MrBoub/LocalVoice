@@ -1,6 +1,6 @@
 # Backlog — nachtrun 2026-12-23
 
-Lens usage this run: performance 1 · latency 1 · robustness 3 · tests 1 · observability 1 · ux 3 · field 1 · prior-art 1 · deps 1 · security 1 · simplify 1 · roadmap 1 · instruments 2 · portability 1
+Lens usage this run: performance 1 · latency 1 · robustness 3 · tests 1 · observability 1 · ux 3 · field 3 · prior-art 1 · deps 1 · security 1 · simplify 1 · roadmap 1 · instruments 2 · portability 1
 
 Status: `ready` · `doing` · `done` · `parked` · `dropped`
 
@@ -48,3 +48,4 @@ Status: `ready` · `doing` · `done` · `parked` · `dropped`
 | B40 | done | 9 | field | other transitions that click: muting mid-word, volume slider | `mute_and_volume_do_not_click` | steps 301 and 245, plain tone 244 |
 | B41 | done | 6 | simplify | public functions nobody uses | search, Windows clippy | four removed |
 | B42 | done | 12 | ux | forecast of the conversation → one button to try that experiment | unit test, lab | lab: told 7.5 ms, measured 35 → about 26 ms on average (stuttering VM) |
+| B43 | done | 20 | field | keyboard and mouse open the gate for 200 ms each ("vlagen van achtergrondgeluid") → experiment `short_clicks` | real recordings (PyPI `keyboardsounds`, used as data only), synthetic test in the repo | gate open while typing 86 → 25 % at normal level; voice intact |

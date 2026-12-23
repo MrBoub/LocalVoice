@@ -351,6 +351,7 @@ Audio is in CI niet echt te testen. Daarom werken we in twee lagen:
 | D62 | Begin van een onderbreking (standaardgedrag) | Laatste frame achterstevoren uitdoven; overgang van 1 ms bij weggegooide frames | De sprong aan het begin was zelf een tik: 10574 → 314 in de test | Drift Accepted | 2026-12-23 |
 | D63 | Dempen en volume | Overgang over 1 ms (dempen) of één blok (volumeschuif) in plaats van een stap | Dempen midden in een woord gaf een tik bij de ander | Drift Accepted | 2026-12-23 |
 | D64 | Advies na een gesprek | Knop "Probeer …" onder Geavanceerd als het gesprek (vanaf 2 min) volgens de voorspelling 1,5 ms of meer sneller had gekund | De voorspelling stond alleen als tekst in de statistieken, je moest zelf de goede schakelaar zoeken | Drift Accepted | 2026-12-23 |
+| D65 | Experiment `short_clicks` ("Toetsenbord en muis minder horen") | Tot de microfoon recent 40 ms boven de drempel was: 10 ms hold i.p.v. 150, 15 ms release, fade-in 10 ms i.p.v. 1. Standaard uit, geen vertraging | Met 13 opgenomen toetsenborden/muizen stond de gate bij alleen tikken 83-89 % van de tijd open: een vlaag kamergeluid per toets. Nu 15-49 %, de klik 2-8 dB zachter, 0,1-0,3 % van de stukjes spraak meer dan 6 dB zachter | Drift Accepted | 2026-12-23 |
 
 ---
 

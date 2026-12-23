@@ -55,6 +55,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 /// Length of one analysis frame (5 ms, independent of the network frame).
 const FRAME_MS: u32 = 5;
+
 /// Frames per second (analysis frames are always 5 ms).
 const FRAMES_PER_SEC: f32 = (1000 / FRAME_MS) as f32;
 
@@ -71,6 +72,20 @@ const RELEASE_MS: f32 = 50.0;
 const DUCK_HOLD_MS: f32 = 20.0;
 /// Release in that case: shorter, but still a ramp (no click).
 const DUCK_RELEASE_MS: f32 = 15.0;
+
+/// Experiment `short_clicks`. A key or mouse click is loud for 6 to 36 ms
+/// (17 recorded keyboards and mice), a syllable for longer. Until the mic was
+/// above the threshold for this long lately, the gate opens gently and
+/// closes soon: otherwise every key press lets 200 ms of room noise through,
+/// and typing or WASD keeps the gate open nearly all the time.
+const CLICK_MS: u32 = 40;
+/// ... hold in that case,
+const CLICK_HOLD_MS: u32 = 10;
+/// ... and fade-in, as a multiple of [`ATTACK_MS`].
+const CLICK_ATTACK: f32 = 10.0;
+/// Time above the threshold counts up to this much, and is forgotten at half
+/// speed below it: a talker keeps the normal hold for 0.2 s between words.
+const VOICED_MAX_MS: u32 = 150;
 
 /// Default distance between noise floor and open threshold.
 pub const DEFAULT_MARGIN_DB: f32 = 9.0;
@@ -371,6 +386,9 @@ pub struct Gate {
     /// The gate is closing because of the bleed criterion (fast release).
     ducked: bool,
     hold: u32,
+    /// Experiment `short_clicks`: time above the threshold lately, in
+    /// half samples; see [`CLICK_MS`].
+    voiced: u32,
 
     // --- thresholds (power), recomputed per frame and on parameter changes ---
     open_thr: f32,
@@ -392,6 +410,9 @@ pub struct Gate {
     frozen: bool,
     /// Output = input (gain 1), the gate decision is ignored.
     bypass: bool,
+
+    /// Experiment `short_clicks`, see [`Gate::set_short_clicks`].
+    short_clicks: bool,
 }
 
 /// What the gate has learned (noise floor, bleed ratio, remote reference),
@@ -425,6 +446,7 @@ impl Gate {
             open: false,
             ducked: false,
             hold: 0,
+            voiced: 0,
             open_thr: f32::INFINITY,
             close_thr: f32::INFINITY,
             duck_close_thr: 0.0,
@@ -437,6 +459,7 @@ impl Gate {
             remote_frame_max: 0.0,
             frozen: false,
             bypass: false,
+            short_clicks: false,
         };
         g.update_thresholds();
         g
@@ -531,6 +554,20 @@ impl Gate {
     }
 
     /// Gates `samples` in place.
+    /// Experiment `short_clicks`: keys and mouse clicks open the gate only
+    /// briefly, see [`CLICK_MS`].
+    pub fn set_short_clicks(&mut self, on: bool) {
+        self.short_clicks = on;
+    }
+
+    /// For measurements: decides on `mic`, applies that to `part` (only the
+    /// voice or only the noise of the same recording).
+    pub fn process_part(&mut self, mic: &[i16], part: &mut [i16]) {
+        for (m, p) in mic.iter().zip(part) {
+            *p = (*p as f32 * self.step(*m as f32 / 32768.0)).round() as i16;
+        }
+    }
+
     pub fn process(&mut self, samples: &mut [i16]) {
         if self.bypass {
             // Keep the envelope and level meter running; output untouched.
@@ -598,9 +635,21 @@ impl Gate {
     /// apply. Kept separate from [`process`](Self::process) so tests can
     /// observe the gain sample by sample.
     #[inline]
+    fn half_samples(&self, ms: u32) -> u32 {
+        self.sample_rate / 1000 * ms * 2
+    }
+
+    /// Not above the threshold long enough to be sure it is a voice.
+    fn maybe_click(&self) -> bool {
+        self.short_clicks && self.voiced < self.half_samples(CLICK_MS)
+    }
+
     fn step(&mut self, x: f32) -> f32 {
         let p = x * x;
         self.env += self.env_coef * (p - self.env);
+        if self.env <= self.close_thr {
+            self.voiced = self.voiced.saturating_sub(1);
+        }
 
         if self.env > self.open_thr {
             self.open = true;
@@ -621,11 +670,23 @@ impl Gate {
                 self.hold = self.hold.min(self.duck_hold_samples);
                 self.ducked = true;
             }
+            if self.env > self.close_thr {
+                self.voiced = (self.voiced + 2).min(self.half_samples(VOICED_MAX_MS));
+            }
+            if self.maybe_click() {
+                self.hold = self.hold.min(self.half_samples(CLICK_HOLD_MS) / 2);
+                self.ducked = true;
+            }
         }
 
         let target = if self.open { 1.0 } else { CLOSED_GAIN };
         if self.gain < target {
-            self.gain = (self.gain + self.attack_step).min(target);
+            let step = if self.maybe_click() {
+                self.attack_step / CLICK_ATTACK
+            } else {
+                self.attack_step
+            };
+            self.gain = (self.gain + step).min(target);
         } else if self.gain > target {
             let step = if self.ducked {
                 self.duck_release_step
@@ -1247,6 +1308,62 @@ mod tests {
         g.restore(&saved);
         assert_eq!(g.snapshot(), saved);
         assert!((g.floor_db() + 60.0).abs() < 3.0, "{}", g.floor_db());
+    }
+
+    /// Key presses: 15 ms of noise dying away, every 0.12 to 0.45 s.
+    fn typing(seed: u64, n: usize, db: f32) -> Vec<f32> {
+        let mut r = Lcg(seed);
+        let mut out = vec![0.0f32; n];
+        let mut t = SR;
+        while t < n {
+            for i in 0..ms(60.0).min(n - t) {
+                let fade = (-(i as f32) / ms(7.0) as f32).exp();
+                out[t + i] = db_to_amp(db) * 1.7 * fade * r.range(-1.0, 1.0);
+            }
+            t += ms(r.range(120.0, 450.0));
+        }
+        out
+    }
+
+    /// Typing kept the gate open nearly all the time. With `short_clicks`
+    /// only for the clicks themselves, while a voice loses nothing.
+    #[test]
+    fn short_clicks_keep_the_gate_closed_while_typing() {
+        let n = 20 * SR;
+        let room = noise(1, n, -58.0);
+        let open = |on: bool, db: f32| {
+            let keys = typing(2, n, db);
+            let mut g = Gate::new(SR as u32);
+            g.set_short_clicks(on);
+            let gains = run(&mut g, &add(&room, &keys), None);
+            let part = &gains[2 * SR..];
+            (
+                part.iter().filter(|g| **g > 0.3).count() as f32 / part.len() as f32,
+                passed(&keys, &gains, 2 * SR..n),
+            )
+        };
+        for db in [-40.0, -30.0] {
+            let ((was, keys_was), (now, keys_now)) = (open(false, db), open(true, db));
+            println!(
+                "typing at {db} dB: open {:.0} -> {:.0} %, clicks passed {:.0} -> {:.0} %",
+                was * 100.0,
+                now * 100.0,
+                keys_was * 100.0,
+                keys_now * 100.0
+            );
+            assert!(was > 0.6 && now < 0.2);
+            assert!(keys_now < keys_was / 2.0);
+        }
+        // Normal and very soft speech.
+        for db in [-22.0, -38.0] {
+            let (voice, _) = speech(3, n, db, Some((0.2, 0.8)));
+            let mut g = Gate::new(SR as u32);
+            g.set_short_clicks(true);
+            let gains = run(&mut g, &add(&room, &voice), None);
+            let through = passed(&voice, &gains, 2 * SR..n);
+            println!("voice at {db} dB: {:.2} % passed", through * 100.0);
+            assert!(through > 0.98);
+        }
     }
 
     /// Result of one simulated conversation (last 40 of 60 s).

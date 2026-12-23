@@ -58,6 +58,9 @@ pub struct Experiments {
     /// Capture: turns down steady room noise per frequency band while the
     /// gate is open (`crate::denoise`), without adding delay.
     pub noise_expander: bool,
+    /// Capture: a key or mouse click opens the gate briefly instead of for
+    /// 200 ms (`crate::gate`).
+    pub short_clicks: bool,
     /// Playout: fills a hole in the voice with more of the same voice
     /// instead of silence (`crate::conceal`).
     pub conceal_pitch: bool,
@@ -245,6 +248,18 @@ pub const LIST: &[ExperimentInfo] = &[
             veel ruis iets doffer klinken.",
         get: |e| e.noise_expander,
         set: |e, v| e.noise_expander = v,
+    },
+    ExperimentInfo {
+        key: "short_clicks",
+        group: NOISE,
+        label: "Toetsenbord en muis minder horen",
+        description: "Werkt op jouw microfoon: de ander hoort het verschil. Een toetsaanslag houdt de gate nu \
+            200 ms open, dus tijdens het gamen gaat bijna steeds het geruis van de kamer mee. Hiermee sluit \
+            hij na een klik vrijwel meteen, en klinkt de klik zelf zachter. Zodra je praat werkt de gate \
+            gewoon. Kost geen vertraging. Gemeten met opnames van echte toetsenborden: gate open 86 % → \
+            ongeveer 25 % van de tijd. Risico: het begin van een woord kan iets zachter klinken.",
+        get: |e| e.short_clicks,
+        set: |e, v| e.short_clicks = v,
     },
 ];
 

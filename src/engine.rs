@@ -928,6 +928,7 @@ fn start_audio(
     };
     // "Hoor jezelf": from the capture to the render thread.
     let (mut self_tx, self_rx) = rtrb::RingBuffer::<i16>::new(SelfVoice::CAPACITY);
+    let short_clicks = shared.experiments.lock().unwrap().short_clicks;
     let mut denoiser = (shared.experiments.lock().unwrap())
         .noise_expander
         .then(|| crate::denoise::Denoiser::new(SAMPLE_RATE));
@@ -972,6 +973,7 @@ fn start_audio(
             let gate = &mut slot.gate;
             gate.set_sensitivity(f32::from_bits(sh.sensitivity.load(Ordering::Relaxed)));
             gate.set_remote_level(sh.remote_level.load());
+            gate.set_short_clicks(short_clicks);
             let raw = frame;
             gate.process(&mut frame);
             if let Some(d) = denoiser.as_mut().filter(|_| !bypass) {
