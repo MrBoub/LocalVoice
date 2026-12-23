@@ -124,3 +124,7 @@
 - Before `b036d29` every run of the night was green at the first try, after it 2 of 7 were red, so "busy runner" was not good enough. Test: `tests/compare.rs` of before and after B47, the whole process frozen every 7 s, 4 runs each. Frozen for 60 ms: old 1 of 4 passed, new 4 of 4. Frozen for 500 ms: old 1 of 4, new 3 of 4. The new code copes better; the tests cannot stand a runner that stops. Tests unchanged, failed job started again.
 
 ### 09:15 Wrap-up
+- Full local check green on `0d0d672`; CI green on `0d0d672` and `0dbc64b` (push and PR runs), and on both failed jobs after starting them again.
+- Draft PR 11 updated, page with chart and clips made, both scheduled tasks gone, lab closed.
+
+**run ended 09:32**

@@ -1,7 +1,7 @@
 # Nachtrun 23 december 2026 — rapport
 
 **Status:** klaar · **Branch:** `claude/nightly-2026-11-18` · **Basis:** `978cea8` · **PR:** [LocalVoice PR 11 (concept)](https://github.com/MrBoub/LocalVoice/pull/11)
-**Looptijd:** 01:35–10:00 · **Items:** 48 klaar, 3 afgevallen, 0 geparkeerd · **Omvang:** 53 bestanden, +6500 / −560 regels
+**Looptijd:** 01:35–09:32 · **Items:** 48 klaar, 3 afgevallen, 0 geparkeerd · **Omvang:** 53 bestanden, +6500 / −560 regels
 **Pagina met grafiek en luisterfragmenten (privé):** https://claude.ai/artifact/DZD9DYd3zehDLA5pWUb2vc
 **Build:** [LocalVoice van CI-run op `bb789e1`](https://github.com/MrBoub/LocalVoice/actions/runs/51276616061/artifacts/17638114455) (laatste wijziging in de app; daarna alleen een test en documentatie)
 
