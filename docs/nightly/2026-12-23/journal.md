@@ -38,3 +38,8 @@
 - CI on 983ec71 green, including `tests/exe_resources.rs` on Windows; its exe runs in the lab.
 - Found by the full check: with every experiment named in it, the status message to the other PC came within 94 bytes of its limit. It now only names what is on (test: all of them on still fits).
 - Full check green (lib 247, 7 integration files, harness 110 s, roundtrip 5). The container restarted at 02:59; nothing lost, the lab has to be started again.
+
+### 03:28 B27 — Forecast of `stat_headroom` during a normal conversation → done
+- Change: a shadow calculation in the playout; after the conversation the log says how many ms the experiment would have saved and how many extra ticks it would have cost.
+- Evidence: 8 model scenarios, 3 x 1 hour each, forecast against really switching it on (table in `docs/latency-research.md` F). Permanent short test.
+- Lesson: an hour of model time costs 13 s optimised; the first debug run was stopped after 6 minutes.

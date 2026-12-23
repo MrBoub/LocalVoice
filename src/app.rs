@@ -943,6 +943,9 @@ impl Control {
                 t.line(),
                 self.backend.experiments.summary()
             ));
+            if let Some(line) = t.reserve_line() {
+                crate::logfile::line(line);
+            }
         }
     }
 
@@ -951,7 +954,13 @@ impl Control {
         let step = std::mem::replace(&mut self.tally_at, Instant::now()).elapsed();
         if st.link == LinkStatus::Connected {
             let glitches = snap.underruns + snap.concealed;
-            self.tally.add(step, snap.latency_ms(), glitches);
+            let reserve = crate::tally::Reserve {
+                now_ms: snap.headroom_ms,
+                forecast_ms: snap.forecast_ms,
+                underruns: snap.underruns,
+                forecast_dry: snap.forecast_dry,
+            };
+            self.tally.add(step, snap.latency_ms(), glitches, reserve);
         } else {
             self.close_tally();
         }
@@ -1108,7 +1117,14 @@ impl Control {
             ..EngineStats::default()
         };
         let helping = self.helper.is_some();
-        let conversation = (!self.tally.is_short()).then(|| self.tally.line());
+        let conversation = (!self.tally.is_short()).then(|| {
+            let mut text = self.tally.line();
+            if let Some(r) = self.tally.reserve_line() {
+                text.push('\n');
+                text.push_str(&r);
+            }
+            text
+        });
         let hearing_self = self.engine.hearing_self();
         self.side.update(|s| {
             s.mic_name = open_name(&st.capture).into();

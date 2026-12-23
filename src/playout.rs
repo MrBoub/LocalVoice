@@ -132,6 +132,27 @@ impl NeedTracker {
     }
 }
 
+/// What experiment `stat_headroom` would have done with the dips that
+/// really happen while it is off: runs along during a normal conversation,
+/// without touching the sound. (Its cost, extra dropouts, depends on how
+/// often a wireless mic stutters, which no simulation can tell.)
+struct Forecast {
+    need: NeedTracker,
+    /// The headroom it would have now, in samples.
+    headroom: f64,
+}
+
+impl Forecast {
+    /// Closes a window with the given need; `true`: with the headroom it
+    /// had, this window would have run dry.
+    fn close_window(&mut self) -> bool {
+        let dry = self.need.cur as f64 > self.headroom + JITTER_RESERVE as f64;
+        let want = (self.need.close_window() as f64).min(MAX_HEADROOM);
+        self.headroom = (self.headroom - STAT_DECAY).max(want);
+        dry
+    }
+}
+
 /// Gain ramp steps per sample.
 const FADE_IN_STEP: f32 = 1.0 / 48.0; // 1 ms
 const FADE_OUT_STEP: f32 = 1.0 / FRAME_SAMPLES as f32; // over one frame
@@ -234,6 +255,11 @@ pub struct PlayoutStats {
     pub target: usize,
     /// Underrun-driven part of the target, in samples.
     pub headroom: usize,
+    /// What experiment `stat_headroom` would have now instead of `headroom`
+    /// (equal while it is on), and the windows of 0.5 s that would have run
+    /// dry with it.
+    pub forecast_headroom: usize,
+    pub forecast_dry: u64,
     /// Output samples rendered so far.
     pub rendered: u64,
     /// Extra input samples consumed by resampling (+) or stretched (-).
@@ -290,6 +316,8 @@ pub struct Playout {
     windows: u32,
     /// Experiment `stat_headroom`.
     need: NeedTracker,
+    /// ... and what it would do while it is off.
+    forecast: Forecast,
     pub stats: PlayoutStats,
 }
 
@@ -354,6 +382,10 @@ impl Playout {
             trough_idx: 0,
             windows: 0,
             need: NeedTracker::new(),
+            forecast: Forecast {
+                need: NeedTracker::new(),
+                headroom: 0.0,
+            },
             stats: PlayoutStats::default(),
         }
     }
@@ -523,6 +555,8 @@ impl Playout {
                             self.need.record(need as usize);
                             self.headroom = self.headroom.max(need).min(MAX_HEADROOM);
                         } else {
+                            let need = self.headroom + (JITTER_RESERVE as f64) + bump;
+                            self.forecast.need.record(need as usize);
                             self.headroom = (self.headroom + bump).min(MAX_HEADROOM);
                         }
                     }
@@ -623,7 +657,14 @@ impl Playout {
 
         if self.experiments.stat_headroom {
             self.update_stat_headroom(trough);
+            self.stats.forecast_headroom = self.headroom as usize;
         } else {
+            if self.primed && self.windows >= SETTLE_WINDOWS {
+                let need = self.headroom + JITTER_RESERVE as f64 - trough as f64;
+                self.forecast.need.record(need.max(0.0) as usize);
+                self.stats.forecast_dry += self.forecast.close_window() as u64;
+                self.stats.forecast_headroom = self.forecast.headroom as usize;
+            }
             self.headroom = (self.headroom - HEADROOM_DECAY).max(0.0);
         }
         let target = self.target();

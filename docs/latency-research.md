@@ -153,6 +153,21 @@ De veldlogs tonen bijna-lege dips en een headroom van 4–10 ms. Het +radio-mode
 Elke underrun is een hoorbaar gaatje. 3,5 ms winnen voor 12× zoveel gaatjes is geen goede ruil. De headroom doet hier wat hij moet doen: een radio-gat van 10 ms is alleen op te vangen met ~10 ms reserve. Beter, maar nog niet gebouwd:
 
 * **Statistiek in plaats van integreren:** zet de headroom op bijvoorbeeld het op-één-na-grootste tekort van de laatste 5 minuten. Eén losse dip kost dan geen blijvende latency, en herhaalde dips wel. Of dat wint, hangt af van hoe vaak de gaten in het echt voorkomen. **Eerst meten:** de log telt dips en underruns met tijdstip, dus een sessie van een uur laat de echte verdeling zien.
+
+  **Update 2026-12-23: de app rekent dit nu zelf uit.** Tijdens een gewoon gesprek loopt een schaduwberekening mee van wat experiment `stat_headroom` met dezelfde dips gedaan zou hebben. Na het gesprek staat in de log (en in het venster) hoeveel ms dat had gescheeld en hoeveel tikjes het had gekost. Getoetst in het model door het experiment echt aan te zetten (3 × 1 uur per rij):
+
+  | Gat gemiddeld elke | Capture → render | Reserve nu | Winst voorspeld / echt | Tikjes nu → voorspeld / echt |
+  |---|---|---|---|---|
+  | 2 s, tot 15 ms | 10 → 3 ms excl. | 17,2 ms | 2,9 / 2,5 ms | 11 → 24 / 22 |
+  | 2 s, tot 15 ms | 3 → 10 ms | 8,2 ms | 0,9 / 0,5 ms | 6 → 21 / 24 |
+  | 30 s, tot 10 ms | 10 → 3 ms excl. | 6,7 ms | 0,5 / 0,3 ms | 3 → 11 / 12 |
+  | 30 s, tot 10 ms | 3 → 10 ms | 4,8 ms | 2,1 / 1,7 ms | 12 → 49 / 47 |
+  | 120 s, tot 15 ms | 10 → 3 ms excl. | 14,1 ms | 6,7 / 8,5 ms | 19 → 39 / 45 |
+  | 120 s, tot 15 ms | 3 → 10 ms | 7,0 ms | 5,0 / 4,9 ms | 9 → 35 / 34 |
+  | 600 s, tot 15 ms | 10 → 3 ms excl. | 5,7 ms | 4,9 / 5,0 ms | 10 → 13 / 13 |
+  | 600 s, tot 15 ms | 3 → 10 ms | 2,0 ms | 1,8 / 1,8 ms | 6 → 10 / 10 |
+
+  Lees: bij zeldzame gaten is het pure winst (5 ms voor 1 extra tikje per uur), bij gaten elke halve minuut niet.
 * **Bron aanpakken:** het gat zit in de radio van de *mic*. Een korter USB-pad (dongle aan een voorpoort of verlengkabel, zodat de dongle vrij zicht heeft op de headset, weg van USB 3-poorten vanwege 2,4 GHz-storing) helpt waarschijnlijk meer dan elke buffer-truc.
 
 ### G. Fase-bewuste jitterbuffer (analyse, niet gebouwd)

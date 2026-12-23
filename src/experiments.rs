@@ -234,6 +234,11 @@ pub const LIST: &[ExperimentInfo] = &[
     },
 ];
 
+/// The name shown for an experiment.
+pub fn label(key: &str) -> &'static str {
+    LIST.iter().find(|e| e.key == key).map_or("?", |e| e.label)
+}
+
 impl Experiments {
     /// The keys that are on, "a, b", or "geen": for the log, "Statistieken
     /// kopiëren" and the other PC. Only what is on: with every key in it the

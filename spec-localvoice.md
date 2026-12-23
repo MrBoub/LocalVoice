@@ -341,6 +341,7 @@ Audio is in CI niet echt te testen. Daarom werken we in twee lagen:
 | D52 | Eerste start en geblokkeerde microfoon | Zolang er niet gekoppeld is opent het venster vanzelf. Weigert Windows de microfoon (privacy), dan zegt het venster dat, met een knop naar die instelling | Een nieuw tray-icoon is meestal verstopt; "is de headset aangesloten?" hielp hier niet | Drift Accepted | 2026-12-23 |
 | D53 | Samenvatting per gesprek | Bij het verbreken, afsluiten of wisselen van experimenten één logregel "Gesprek: duur, vertraging gem./min-max, haperingen per uur, experimenten"; ook in het venster | Een avond met andere instellingen was niet te vergelijken | Drift Accepted | 2026-12-23 |
 | D54 | Versie-id van CI | De commit van de branch, ook bij pull-request-builds | De twee CI-builds van dezelfde code kregen verschillende ids en waarschuwden voor elkaar | Drift Accepted | 2026-12-23 |
+| D55 | Voorspelling van `stat_headroom` | Schaduwberekening tijdens elk gesprek; uitkomst (ms sneller, extra tikjes) in log en venster | Of dat experiment loont hangt af van hoe vaak de eigen headset hapert; dat kan geen simulatie zeggen. In het model komt de voorspelling uit | Drift Accepted | 2026-12-23 |
 
 ---
 

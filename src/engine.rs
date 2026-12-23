@@ -136,6 +136,9 @@ pub struct Snapshot {
     pub gate_floor_db: f32,
     pub gate_level_db: f32,
     pub headroom_ms: f32,
+    /// See `PlayoutStats::forecast_headroom` and `forecast_dry`.
+    pub forecast_ms: f32,
+    pub forecast_dry: u64,
     pub stalled: u64,
 }
 
@@ -205,6 +208,8 @@ type PacketProducer = rtrb::Producer<RxPacket>;
 #[derive(Default)]
 struct Stats {
     headroom: AtomicU32,
+    forecast: AtomicU32,
+    forecast_dry: AtomicU64,
     stalled: AtomicU64,
     sessions: AtomicU64,
     sent: AtomicU64,
@@ -757,6 +762,8 @@ impl Engine {
             gate_floor_db: f32::from_bits(self.shared.gate_floor_db.load(Ordering::Relaxed)),
             gate_level_db: f32::from_bits(self.shared.gate_level_db.load(Ordering::Relaxed)),
             headroom_ms: r(&s.headroom),
+            forecast_ms: r(&s.forecast),
+            forecast_dry: s.forecast_dry.load(Ordering::Relaxed),
             stalled: l(&s.stalled),
         }
     }
@@ -1096,6 +1103,9 @@ fn start_audio(
         st.skipped.store(ps.skipped_frames, Ordering::Relaxed);
         st.stalled.store(ps.stalled_frames, Ordering::Relaxed);
         st.headroom.store(ps.headroom as u32, Ordering::Relaxed);
+        st.forecast
+            .store(ps.forecast_headroom as u32, Ordering::Relaxed);
+        st.forecast_dry.store(ps.forecast_dry, Ordering::Relaxed);
         st.late.store(playout.jb.stats.late, Ordering::Relaxed);
         want
     });

@@ -1,6 +1,6 @@
 # Backlog — nachtrun 2026-12-23
 
-Lens usage this run: performance 1 · latency 1 · robustness 2 · tests 1 · observability 1 · ux 2 · field 1 · prior-art 0 · deps 0 · security 0 · simplify 0 · roadmap 1 · instruments 1 · portability 1
+Lens usage this run: performance 1 · latency 1 · robustness 2 · tests 1 · observability 1 · ux 2 · field 1 · prior-art 0 · deps 0 · security 0 · simplify 0 · roadmap 1 · instruments 2 · portability 1
 
 Status: `ready` · `doing` · `done` · `parked` · `dropped`
 
@@ -32,3 +32,5 @@ Status: `ready` · `doing` · `done` · `parked` · `dropped`
 | B24 | done | 8 | ux | microphone blocked by Windows' privacy settings: say so, with a button | unit test | text + `ms-settings:` button; not tested on real Windows |
 | B25 | done | 8 | ux | first start: nothing visible but a hidden tray icon → open the window until paired | lab | |
 | B26 | dropped | - | latency | network thread without MMCSS priority | - | wrong lead: it already has it (`engine.rs`, `NetThread::run`) |
+| B27 | done | 16 | instruments | is `stat_headroom` worth it on the real headsets? Forecast it during a normal conversation | model: forecast vs really on | gain within 1.8 ms (mostly < 0.5), ticks within 15 %; line in log and window |
+| B28 | dropped | - | latency | ignore dropouts of the first seconds after a restart | - | already ignored for 2 s; longer has no field evidence, B27 will show it |
