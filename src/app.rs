@@ -53,6 +53,11 @@ fn peer_name(fp: Option<Fingerprint>) -> String {
         .unwrap_or_else(|| "andere pc".into())
 }
 
+/// Name of an open stream's device, or "".
+fn open_name(info: &Option<crate::audio::backend::StreamInfo>) -> &str {
+    info.as_ref().map_or("", |i| i.name.as_str())
+}
+
 /// Entry point for the tray app. Returns when the user chooses "Afsluiten".
 pub fn run() -> Result<(), String> {
     let instance = match SingleInstance::acquire() {
@@ -515,6 +520,8 @@ impl Control {
                 name: self.my_name.clone(),
                 muted: st.muted,
                 no_sound: st.audio_error.is_some(),
+                mic_name: remote::open_name(open_name(&st.capture)),
+                out_name: remote::open_name(open_name(&st.render)),
             };
             if let Some(body) = remote::encode(&RemoteMsg::State { state }) {
                 self.engine.send_control(body);
@@ -891,6 +898,8 @@ impl Control {
             ..EngineStats::default()
         };
         self.side.update(|s| {
+            s.mic_name = open_name(&st.capture).into();
+            s.out_name = open_name(&st.render).into();
             s.status = status;
             s.muted = st.muted;
             s.stats = stats;

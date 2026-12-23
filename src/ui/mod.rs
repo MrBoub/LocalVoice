@@ -73,6 +73,9 @@ const SAVE_DEBOUNCE: Duration = Duration::from_secs(1);
 /// How long an engine notice stays in the tray menu.
 const NOTICE_TIME: Duration = Duration::from_secs(60);
 
+/// How long a neutral message stays in the window.
+const INFO_TIME: Duration = Duration::from_secs(8);
+
 /// Fatal UI start-up errors.
 #[derive(Debug)]
 pub enum UiError {
@@ -154,7 +157,7 @@ pub fn run_ui(engine: impl EngineHandle + 'static, config_path: PathBuf) -> Resu
         }
     };
     let shell = Rc::new(RefCell::new(Shell {
-        form: settings::Form::new(&config),
+        form: settings::Form::default(),
         engine: Box::new(engine),
         commands,
         config,
@@ -165,6 +168,7 @@ pub fn run_ui(engine: impl EngineHandle + 'static, config_path: PathBuf) -> Resu
         hotkeys,
         events: ev_rx,
         notice: None,
+        info: None,
         open_settings: false,
         settings_open: false,
         focus_settings: false,
@@ -211,6 +215,7 @@ fn run_settings_window(shell: &Rc<RefCell<Shell>>, waker: &Waker) {
     waker.set_egui(None);
     let mut sh = shell.borrow_mut();
     sh.settings_open = false;
+    sh.pause_hotkey(false); // closed while recording
     sh.save_now();
     if let Err(e) = result {
         // E.g. no OpenGL 2 driver. Don't retry in a loop: show it in the menu.
@@ -294,6 +299,8 @@ pub(crate) struct Shell {
     events: Receiver<ShellEvent>,
     /// Latest engine notice (or save error) and when it arrived.
     pub(crate) notice: Option<(String, Instant)>,
+    /// Neutral message ("gekopieerd", "gewijzigd door de andere pc").
+    pub(crate) info: Option<(String, Instant)>,
     /// Request to open the settings window (handled by `run_ui`).
     open_settings: bool,
     settings_open: bool,
@@ -341,10 +348,15 @@ impl Shell {
                 self.send(UiCommand::SetHighPass(on));
             }
         }
-        self.notice = Some((
-            "Instelling gewijzigd door de andere pc.".into(),
-            Instant::now(),
-        ));
+        self.set_info("Instelling gewijzigd door de andere pc.");
+    }
+
+    pub(crate) fn set_info(&mut self, text: &str) {
+        self.info = Some((text.into(), Instant::now()));
+    }
+
+    pub(crate) fn pause_hotkey(&self, on: bool) {
+        self.hotkeys.pause(on);
     }
 
     pub(crate) fn edit_config(&mut self, f: impl FnOnce(&mut Config)) {
@@ -448,6 +460,13 @@ impl Shell {
             .is_some_and(|(_, t)| t.elapsed() > NOTICE_TIME)
         {
             self.notice = None;
+        }
+        if self
+            .info
+            .as_ref()
+            .is_some_and(|(_, t)| t.elapsed() > INFO_TIME)
+        {
+            self.info = None;
         }
         if self
             .dirty_since

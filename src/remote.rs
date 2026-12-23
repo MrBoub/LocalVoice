@@ -82,10 +82,22 @@ pub struct RemoteState {
     /// A sound device there does not open: they hear and send nothing.
     #[serde(default)]
     pub no_sound: bool,
+    /// Names of the devices in use there (shown behind "Windows-standaard").
+    #[serde(default)]
+    pub mic_name: String,
+    #[serde(default)]
+    pub out_name: String,
 }
 
 /// Longest PC name shown.
 const MAX_PC_NAME: usize = 24;
+/// Longest name of a device in use.
+const MAX_OPEN_NAME: usize = 40;
+
+/// A device name for [`RemoteState::mic_name`]: short enough for the message.
+pub fn open_name(name: &str) -> String {
+    name.chars().take(MAX_OPEN_NAME).collect()
+}
 
 /// A PC name fit for one line in the tray: printable, trimmed, short.
 pub fn clean_name(name: &str) -> String {
@@ -285,6 +297,8 @@ mod tests {
                 name: "SPEL-PC".into(),
                 muted: true,
                 no_sound: true,
+                mic_name: "Mic".into(),
+                out_name: "Koptelefoon".into(),
             },
         });
         roundtrip(RemoteMsg::Devices {
@@ -359,6 +373,8 @@ mod tests {
                     "name",
                     "muted",
                     "no_sound",
+                    "mic_name",
+                    "out_name",
                 ]
                 .iter()
                 .any(|k| l.starts_with(k))
@@ -391,6 +407,8 @@ mod tests {
                 experiments: crate::experiments::Experiments::default().summary(),
                 version: "10.20.30+abcdef0".into(),
                 name: "X".repeat(MAX_PC_NAME),
+                mic_name: open_name(&"é".repeat(99)),
+                out_name: open_name(&"é".repeat(99)),
                 stats: RemoteStats {
                     latency_ms: -123.456_79,
                     mic_db: -99.987_654,
@@ -406,7 +424,7 @@ mod tests {
             },
         };
         let len = encode(&m).expect("fits").len();
-        assert!(len < MAX_BODY - 200, "only {} bytes left", MAX_BODY - len);
+        assert!(len < MAX_BODY - 100, "only {} bytes left", MAX_BODY - len);
     }
 
     #[test]

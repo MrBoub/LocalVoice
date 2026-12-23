@@ -11,3 +11,16 @@
 - Change: the real Windows exe now runs on two virtual PCs (`tools/wine-lab`). It found two bugs at once: the app quit when a sound device did not open at start, and a second start did nothing. Both fixed; "no sound" is now shown even while connected.
 - Evidence: `tests/audio_retry.rs` (2), `no_sound_is_a_problem_even_while_connected`; lab: pairing by clicking, code equal on both, connected. Lint both targets ok, lib 217, integration 4 files ok.
 - Next: B4 (seen in the lab: loud double talk closes both gates).
+### 02:01 B4, B5, B8–B10 — Gate in double talk, names, mute status, countdown → done
+- Change: bleed ratio follows the 30 % quantile instead of the median; ducking reference before the volume slider; PC names, "de ander heeft de microfoon gedempt", real countdown.
+- Evidence: `conversation_benchmark` (36 % → 7 % cut), full suite green (lib 223, 4 integration files, harness, roundtrip), lab.
+- Trade-off noted: after she moves closer the gate needs ~5 s instead of ~3 s to adapt.
+
+### 02:10 B7, B17 — Discovery on every network, handshake replay → done
+- Change: beacons to every subnet broadcast; a peer on two networks no longer disturbs the session; a new session takes over only after its first valid packet.
+- Evidence: lab A/B with a VPN-like default route (old: never, new: 2 s); unplugging one of two cables: other one takes over in 2 s; `tests/session_replay.rs` fails without the fix.
+- Clippy asked for a type alias in the new test; fixed before the push.
+
+### 02:15 B6, B11, B12 — Window in three pages, press-to-record hotkey, device names → done
+- Change: Basis / Andere pc / Geavanceerd, mute button, autostart box, neutral messages no longer orange, name behind "Windows-standaard" (also of the other PC).
+- Evidence: unit tests for the recorder and the texts; lab screenshots; recorded Ctrl+Shift+F9 by pressing it.

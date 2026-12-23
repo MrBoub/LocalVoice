@@ -17,7 +17,7 @@ Volledig ontwerp: [`spec-localvoice.md`](spec-localvoice.md).
 | M2 | Jitterbuffer + klokdrift | ✅ simulatie / 🧪 hardware |
 | M3 | Discovery + herstel na slaapstand/IP-wissel | ✅ zelftest / 🧪 hardware |
 | M4 | Koppelen (code) + versleuteling | ✅ zelftest / 🧪 hardware |
-| M5 | Tray, sneltoets, instellingen | 🧪 alleen type-gecheckt, nog nooit gedraaid |
+| M5 | Tray, sneltoets, instellingen | ✅ end-to-end in de Wine-lab (`tools/wine-lab`) / 🧪 hardware |
 | M6 | Noise gate + slimme demping | ✅ unit tests / 🧪 hardware |
 | M7 | Device hot-swap + firewall-helper | 🧪 alleen type-gecheckt |
 | M8 | Lage-latency modus, autostart | ✅ exclusive getest op hardware / 🧪 autostart |
@@ -46,9 +46,9 @@ Het artifact bevat twee bestanden uit dezelfde code:
 | `.\LocalVoiceCli.exe --loopback` | Microfoon → eigen headset (latency van je eigen hardware) |
 | `.\LocalVoiceCli.exe --model` | Latency-model in gesimuleerde tijd (onderzoek, zie [`docs/latency-research.md`](docs/latency-research.md)) |
 
-**Instellingen op afstand:** in het instellingenvenster staat, zodra de pc's verbonden zijn, de sectie **Andere pc** met de schuiven, apparaten, lage-latency modus en live statistieken van de andere pc. Wijzigen kan alleen als op die pc het vinkje **Op afstand → Andere pc mag mijn instellingen wijzigen** aan staat (standaard aan). Een wijziging wordt op die pc opgeslagen en daar gemeld.
+**Instellingen op afstand:** in het instellingenvenster staat het tabblad **Andere pc** met, zodra de pc's verbonden zijn, de schuiven, apparaten, lage-latency modus en live statistieken van de andere pc. Wijzigen kan alleen als op die pc het vinkje **Op afstand → Andere pc mag mijn instellingen wijzigen** aan staat (standaard aan). Een wijziging wordt op die pc opgeslagen en daar gemeld.
 
-**Logbestand:** `%APPDATA%\LocalVoice\localvoice.log` (max 1 MB, daarna `localvoice.log.1`). Bevat start, gekozen apparaten, verbindingen, meldingen, elke tik/underrun/verlies met tijdstip, en elke minuut de statistieken. In het instellingenvenster: **Statistieken → Logmap openen** en **Statistieken kopiëren**.
+**Logbestand:** `%APPDATA%\LocalVoice\localvoice.log` (max 1 MB, daarna `localvoice.log.1`). Bevat start, gekozen apparaten, verbindingen, meldingen, elke tik/underrun/verlies met tijdstip, en elke minuut de statistieken. In het instellingenvenster: **Geavanceerd → Statistieken → Logmap openen** en **Statistieken kopiëren**.
 
 Instellingen en de koppeling staan in `%APPDATA%\LocalVoice\` (`config.toml`, `identity.key` versleuteld met DPAPI).
 

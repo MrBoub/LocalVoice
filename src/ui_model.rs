@@ -228,6 +228,9 @@ pub struct UiSnapshot {
     pub stats: EngineStats,
     pub capture_devices: Vec<AudioDevice>,
     pub render_devices: Vec<AudioDevice>,
+    /// Names of the devices in use now (empty: none).
+    pub mic_name: String,
+    pub out_name: String,
     pub pairing: PairingState,
     /// No discovery packets for 10 s: offer "Firewall-regel toevoegen".
     pub firewall_suspected: bool,
@@ -328,6 +331,8 @@ impl Default for UiSnapshot {
             stats: EngineStats::default(),
             capture_devices: Vec::new(),
             render_devices: Vec::new(),
+            mic_name: String::new(),
+            out_name: String::new(),
             pairing: PairingState::Idle,
             firewall_suspected: false,
             remote: None,
@@ -536,6 +541,22 @@ pub fn engine_status(
         (None, None) => EngineStatus::Searching,
     }
 }
+
+/// Text of a device drop-down. `open` = name of the device in use, shown
+/// behind "Windows-standaard" so you can see what that is.
+pub fn device_text(chosen: &Option<String>, devices: &[AudioDevice], open: &str) -> String {
+    match chosen {
+        None if open.is_empty() => DEFAULT_DEVICE.into(),
+        None => format!("{DEFAULT_DEVICE} ({open})"),
+        Some(id) => devices
+            .iter()
+            .find(|d| &d.id == id)
+            .map_or_else(|| "Niet aangesloten apparaat".into(), |d| d.name.clone()),
+    }
+}
+
+/// The "follow Windows" choice in the device drop-downs.
+pub const DEFAULT_DEVICE: &str = "Windows-standaard";
 
 /// Seconds left in the 60 s pairing window (at least 1 while it is open).
 pub fn pairing_seconds_left(elapsed: std::time::Duration) -> u32 {
@@ -1309,5 +1330,17 @@ mod tests {
             .silence_reason()
             .unwrap()
             .contains("geen geluid"));
+    }
+
+    #[test]
+    fn device_drop_down_text() {
+        let list = [AudioDevice::new("a", "Arctis Nova 5")];
+        assert_eq!(device_text(&None, &list, ""), "Windows-standaard");
+        assert_eq!(
+            device_text(&None, &list, "Arctis Nova 5"),
+            "Windows-standaard (Arctis Nova 5)"
+        );
+        assert_eq!(device_text(&Some("a".into()), &list, "x"), "Arctis Nova 5");
+        assert!(device_text(&Some("b".into()), &list, "x").starts_with("Niet aangesloten"));
     }
 }

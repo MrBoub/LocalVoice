@@ -62,6 +62,25 @@ impl Hotkeys {
     }
 }
 
+impl Hotkeys {
+    /// While a new hotkey is being recorded, pressing the old one must not
+    /// toggle the mute.
+    pub(crate) fn pause(&self, on: bool) {
+        let id = match self.current {
+            Some(hk) if !on => u64::from(hk.id()),
+            _ => NONE,
+        };
+        self.active_id.store(id, Ordering::Relaxed);
+    }
+}
+
+/// Is this virtual key held down right now?
+pub(crate) fn key_down(vk: u16) -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+    // SAFETY: no pointers; the top bit is "down now".
+    unsafe { GetAsyncKeyState(i32::from(vk)) < 0 }
+}
+
 fn to_global(hk: &Hotkey) -> Result<HotKey, String> {
     let mut mods = Modifiers::empty();
     for (on, m) in [
