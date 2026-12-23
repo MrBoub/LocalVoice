@@ -10,8 +10,7 @@ use std::process::Command;
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=GITHUB_SHA");
-    let id = std::env::var("GITHUB_SHA")
-        .ok()
+    let id = commit()
         .map(|s| s.chars().take(7).collect::<String>())
         .filter(|s| s.len() == 7 && s.chars().all(|c| c.is_ascii_hexdigit()))
         .unwrap_or_else(|| "dev".to_string());
@@ -19,6 +18,26 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         resources(&id);
     }
+}
+
+/// The commit CI builds. For a pull request `GITHUB_SHA` is a temporary merge
+/// commit, so the same code would get another version than the build of the
+/// branch itself, and two PCs would warn about each other. Its second parent
+/// is the real commit. (Read from the commit itself: CI's checkout has no
+/// history to ask.)
+fn commit() -> Option<String> {
+    let sha = std::env::var("GITHUB_SHA").ok()?;
+    let raw = Command::new("git").args(["cat-file", "-p", &sha]).output();
+    let second_parent = raw.ok().and_then(|o| {
+        let text = String::from_utf8_lossy(&o.stdout).into_owned();
+        let mut parents = text
+            .lines()
+            .take_while(|l| !l.is_empty())
+            .filter_map(|l| l.strip_prefix("parent "))
+            .map(str::to_string);
+        parents.nth(1)
+    });
+    Some(second_parent.unwrap_or(sha))
 }
 
 fn resources(build: &str) {

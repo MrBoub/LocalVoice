@@ -430,12 +430,14 @@ mod tests {
     /// in one message, or the other PC would silently stop getting updates.
     #[test]
     fn full_state_message_fits() {
+        let mut all_on = crate::experiments::Experiments::default();
+        all_on.apply_list("all");
         let id = "{0.0.1.00000000}.{12345678-1234-1234-1234-123456789012}";
         let m = RemoteMsg::State {
             state: RemoteState {
                 capture_device: Some(id.into()),
                 render_device: Some(id.into()),
-                experiments: crate::experiments::Experiments::default().summary(),
+                experiments: all_on.summary(),
                 version: "10.20.30+abcdef0".into(),
                 name: "X".repeat(MAX_PC_NAME),
                 mic_name: open_name(&"é".repeat(99)),

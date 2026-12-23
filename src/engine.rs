@@ -279,6 +279,9 @@ struct Shared {
     /// moment (ns since `epoch`; 0 = off). Enforced by the capture thread
     /// itself, so it ends on time whatever the other PC or the UI do.
     remote_measure_until: AtomicU64,
+    /// "Hoor jezelf": our own mic (after the gate) in our own headset until
+    /// this moment (ns since `epoch`, 0 = off).
+    hear_self_until: AtomicU64,
 }
 
 /// The gate plus what it had learned before a remote measurement opened it.
@@ -540,6 +543,7 @@ impl Engine {
             measure_recorded: AtomicU64::new(0),
             measure_len: AtomicU64::new(0),
             remote_measure_until: AtomicU64::new(0),
+            hear_self_until: AtomicU64::new(0),
         });
 
         let (cmd_tx, cmd_rx) = mpsc::channel();
@@ -676,6 +680,21 @@ impl Engine {
     /// "Bromfilter": high-pass the mic (~90 Hz) before the gate.
     pub fn set_high_pass(&self, on: bool) {
         self.shared.high_pass.store(on, Ordering::Relaxed);
+    }
+
+    /// "Hoor jezelf": plays what the other PC gets from our mic in our own
+    /// headset for `time` (zero = stop). Works without a connection.
+    pub fn hear_self(&self, time: Duration) {
+        let until = if time.is_zero() {
+            0
+        } else {
+            self.now_ns() + time.as_nanos() as u64
+        };
+        self.shared.hear_self_until.store(until, Ordering::Relaxed);
+    }
+
+    pub fn hearing_self(&self) -> bool {
+        self.now_ns() < self.shared.hear_self_until.load(Ordering::Relaxed)
     }
 
     /// Level meter reading since the previous call (peak level, whether the
@@ -895,6 +914,11 @@ fn start_audio(
     let mut counter = 0u64;
     let mut hp = crate::filter::HighPass::new(HIGH_PASS_HZ, SAMPLE_RATE);
     let mut hp_on = false;
+    // "Hoor jezelf": from the capture to the render thread.
+    let (mut self_tx, self_rx) = rtrb::RingBuffer::<i16>::new(SelfVoice::CAPACITY);
+    let mut denoiser = (shared.experiments.lock().unwrap())
+        .noise_expander
+        .then(|| crate::denoise::Denoiser::new(SAMPLE_RATE));
     let capture_cb = Box::new(move |mut mono: &[i16], period: u32| {
         let period = period.min(u16::MAX as u32) as u16;
         let now = sh.epoch.elapsed();
@@ -936,7 +960,11 @@ fn start_audio(
             let gate = &mut slot.gate;
             gate.set_sensitivity(f32::from_bits(sh.sensitivity.load(Ordering::Relaxed)));
             gate.set_remote_level(sh.remote_level.load());
+            let raw = frame;
             gate.process(&mut frame);
+            if let Some(d) = denoiser.as_mut().filter(|_| !bypass) {
+                d.process(&raw, &mut frame);
+            }
             sh.gate_open.store(gate.is_open(), Ordering::Relaxed);
             sh.gate_floor_db
                 .store(f32_bits(gate.floor_db()), Ordering::Relaxed);
@@ -950,6 +978,11 @@ fn start_audio(
                 sh.meter_open_seen.store(true, Ordering::Relaxed);
             }
             drop(slot);
+            if (now.as_nanos() as u64) < sh.hear_self_until.load(Ordering::Relaxed) {
+                for s in &frame {
+                    let _ = self_tx.push(*s); // full: the headset stands still
+                }
+            }
             if sh.muted.load(Ordering::Relaxed) {
                 frame.fill(0);
             }
@@ -993,6 +1026,8 @@ fn start_audio(
     let mut session = u64::MAX;
     let mut avg_fill = 0.0f32;
     let mut beep = Beep::default();
+    let mut limiter = Limiter::default();
+    let mut self_voice = SelfVoice::new(self_rx);
     let mut queue = RenderQueue::new();
     let mut clock = StreamClock::default();
     let mut counter = 0u64;
@@ -1032,7 +1067,8 @@ fn start_audio(
         }
         counter += want as u64;
         let vol = f32::from_bits(sh.volume.load(Ordering::Relaxed));
-        sh.remote_level.store(level_then_volume(out, vol));
+        sh.remote_level
+            .store(level_then_volume(out, vol, &mut limiter));
         // The local mute beep is mixed in after measuring the remote level,
         // so it never counts as "the other person talking".
         match sh.beep.swap(0, Ordering::Relaxed) {
@@ -1041,6 +1077,8 @@ fn start_audio(
             _ => {}
         }
         beep.mix(out);
+        let hear = sh.hear_self_until.load(Ordering::Relaxed);
+        self_voice.mix(out, (sh.epoch.elapsed().as_nanos() as u64) < hear);
 
         let st = &sh.stats;
         let fill = playout.fill() as f32;
@@ -1083,14 +1121,82 @@ fn start_audio(
 /// the gate's reference for the other person's voice in our mic. That voice
 /// comes through the room, so turning her down here does not make it softer
 /// (measured after the volume, ducking faded out with the slider).
-fn level_then_volume(out: &mut [i16], vol: f32) -> f32 {
+fn level_then_volume(out: &mut [i16], vol: f32, limiter: &mut Limiter) -> f32 {
     let level = gate::rms(out);
     if (vol - 1.0).abs() > 1e-3 {
         for s in out.iter_mut() {
-            *s = (*s as f32 * vol).clamp(-32768.0, 32767.0) as i16;
+            *s = limiter.step(*s as f32 * vol) as i16;
         }
     }
     level
+}
+
+/// Keeps a volume above 100 % from clipping: a shout is turned down instead
+/// of cut off (which crackles). No delay: the gain follows the peaks at once
+/// and recovers in about 0.1 s.
+#[derive(Default)]
+struct Limiter {
+    peak: f32,
+}
+
+impl Limiter {
+    /// -1 dBFS.
+    const CEILING: f32 = 29_200.0;
+    /// Per sample; e-fold in 100 ms.
+    const RELEASE: f32 = 1.0 - 1.0 / (0.1 * SAMPLE_RATE as f32);
+
+    #[inline]
+    fn step(&mut self, x: f32) -> f32 {
+        self.peak = (self.peak * Self::RELEASE).max(x.abs());
+        if self.peak > Self::CEILING {
+            x * Self::CEILING / self.peak
+        } else {
+            x
+        }
+    }
+}
+
+/// "Hoor jezelf": our own mic on its way to our own headset. A plain queue:
+/// the two devices drift apart about 1 ms in the seconds this lasts.
+struct SelfVoice {
+    rx: rtrb::Consumer<i16>,
+    playing: bool,
+}
+
+impl SelfVoice {
+    /// 200 ms.
+    const CAPACITY: usize = SAMPLE_RATE as usize / 5;
+    /// Kept in hand on top of one render period: 12 ms, for a mic that
+    /// delivers every 10 ms.
+    const RESERVE: usize = SAMPLE_RATE as usize * 12 / 1000;
+
+    fn new(rx: rtrb::Consumer<i16>) -> Self {
+        SelfVoice { rx, playing: false }
+    }
+
+    fn mix(&mut self, out: &mut [i16], on: bool) {
+        let have = self.rx.slots();
+        if !on {
+            self.playing = false;
+            if let Ok(old) = self.rx.read_chunk(have) {
+                old.commit_all();
+            }
+            return;
+        }
+        self.playing = if self.playing {
+            have >= out.len()
+        } else {
+            have >= out.len() + Self::RESERVE
+        };
+        if self.playing {
+            for (o, s) in out
+                .iter_mut()
+                .zip(std::iter::from_fn(|| self.rx.pop().ok()))
+            {
+                *o = o.saturating_add(s);
+            }
+        }
+    }
 }
 
 /// Short sine with a smooth envelope, mixed into the local headset only.
@@ -1748,14 +1854,54 @@ mod tests {
     #[test]
     fn ducking_reference_ignores_the_volume_slider() {
         let quiet = tone(480, 0.45);
-        let full = level_then_volume(&mut quiet.clone(), 1.0);
+        let full = level_then_volume(&mut quiet.clone(), 1.0, &mut Limiter::default());
         assert!(full > 0.3);
         for vol in [0.0, 0.25, 2.0] {
             let mut out = quiet.clone();
-            assert_eq!(level_then_volume(&mut out, vol), full);
+            assert_eq!(
+                level_then_volume(&mut out, vol, &mut Limiter::default()),
+                full
+            );
             let after = gate::rms(&out);
             assert!((after - (full * vol).min(1.0)).abs() < 0.05 * (1.0 + vol));
         }
+    }
+
+    /// Share of a filtered-out sine that is left over (distortion).
+    fn distortion(x: &[i16]) -> f64 {
+        let (mut a, mut b, mut total) = (0.0, 0.0, 0.0);
+        for (i, s) in x.iter().enumerate() {
+            let (sin, cos) = (std::f64::consts::TAU * i as f64 / 100.0).sin_cos();
+            a += *s as f64 * sin;
+            b += *s as f64 * cos;
+            total += (*s as f64).powi(2);
+        }
+        let own = (a * a + b * b) * 2.0 / x.len() as f64;
+        ((total - own).max(0.0) / total).sqrt()
+    }
+
+    #[test]
+    fn loud_voice_above_100_percent_is_turned_down_not_clipped() {
+        let sine = |amp: f64| -> Vec<i16> {
+            (0..48_000)
+                .map(|i| (amp * (std::f64::consts::TAU * i as f64 / 100.0).sin()) as i16)
+                .collect()
+        };
+        let mut out = sine(20_000.0);
+        level_then_volume(&mut out, 2.0, &mut Limiter::default());
+        let clipped: Vec<i16> = sine(20_000.0).iter().map(|s| s.saturating_mul(2)).collect();
+        let (new, old) = (distortion(&out[4800..]), distortion(&clipped[4800..]));
+        println!(
+            "distortion {:.2} %, clipping {:.1} %",
+            new * 100.0,
+            old * 100.0
+        );
+        assert!(new < 0.01 && old > 0.05);
+        assert!(out.iter().all(|s| s.unsigned_abs() <= 29_201));
+        // Not loud: exactly the volume asked for.
+        let mut out = sine(5_000.0);
+        level_then_volume(&mut out, 2.0, &mut Limiter::default());
+        assert!(out.iter().zip(sine(5_000.0)).all(|(o, s)| *o == s * 2));
     }
 
     #[test]

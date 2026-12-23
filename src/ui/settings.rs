@@ -6,8 +6,8 @@ use super::Shell;
 use crate::config::{Hotkey, HotkeyRecorder, Recorded, SENSITIVITY_DB_SPAN, VOLUME_MAX};
 use crate::ui_model::{
     circle_rgba, device_text, status_line, tray_colour, AudioDevice, CompareView, EngineStatus,
-    PairingState, RoundTripView, TrayColour, UiCommand, DEFAULT_DEVICE, HELPING, LATENCY_LABEL,
-    LATENCY_NOTE, MEASURING_HERE,
+    PairingState, RoundTripView, TrayColour, UiCommand, DEFAULT_DEVICE, HEAR_SELF_S, HELPING,
+    LATENCY_LABEL, LATENCY_NOTE, MEASURING_HERE,
 };
 use eframe::egui::{self, Color32, RichText};
 use std::cell::RefCell;
@@ -113,7 +113,13 @@ impl eframe::App for SettingsApp {
         }
         // 10 Hz is what the engine publishes: the level meter moves. Faster
         // while recording a hotkey, so a short tap is not missed.
-        let ms = if sh.form.recording.is_some() { 15 } else { 100 };
+        // Behind a game nobody watches the meter closely: leave the GPU alone.
+        let focused = ctx.input(|i| i.focused);
+        let ms = match (&sh.form.recording, focused) {
+            (Some(_), _) => 15,
+            (None, true) => 100,
+            (None, false) => 250,
+        };
         ctx.request_repaint_after(Duration::from_millis(ms));
     }
 
@@ -182,6 +188,12 @@ fn draw(sh: &mut Shell, ui: &mut egui::Ui) {
     // Only while there is something to do or to see.
     if !paired || sh.snapshot.pairing != PairingState::Idle {
         pairing_section(sh, ui);
+    }
+
+    if sh.snapshot.mic_blocked && ui.button("Privacy-instellingen openen").clicked() {
+        let _ = std::process::Command::new("explorer")
+            .arg("ms-settings:privacy-microphone")
+            .spawn();
     }
 
     if sh.snapshot.firewall_suspected {
@@ -278,6 +290,22 @@ fn basic_page(sh: &mut Shell, ui: &mut egui::Ui) {
             });
             ui.end_row();
 
+            ui.label("");
+            let on = sh.snapshot.hearing_self;
+            let text = if on { "Stop met luisteren" } else { "Hoor jezelf" };
+            if ui
+                .button(text)
+                .on_hover_text(format!(
+                    "Laat {HEAR_SELF_S} seconden in je eigen koptelefoon horen wat de ander van \
+                     jou krijgt, iets vertraagd. Handig om de gevoeligheid en de filters in te \
+                     stellen. Werkt ook als de andere pc uit staat."
+                ))
+                .clicked()
+            {
+                sh.send(UiCommand::HearSelf(!on));
+            }
+            ui.end_row();
+
             ui.label("Bromfilter");
             let mut hp = sh.config.high_pass;
             if ui
@@ -371,6 +399,9 @@ fn advanced_page(sh: &mut Shell, ui: &mut egui::Ui) {
                         ui.end_row();
                     }
                 });
+            if let Some(line) = &sh.snapshot.conversation {
+                ui.label(format!("Dit gesprek: {line}"));
+            }
             ui.add(egui::Label::new(RichText::new(LATENCY_NOTE).weak()).wrap());
             ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
@@ -411,12 +442,23 @@ fn experiments_section(sh: &mut Shell, ui: &mut egui::Ui) {
                 return;
             }
             ui.weak(
-                "Onbewezen verbeteringen. Zet ze een voor een aan en meet het verschil \
-                 (Rondetijd meten, bij Andere pc). Wijzigen herstart de audio kort.",
+                "Nog niet bewezen op echte headsets. Zet er een aan, luister een avond en zet \
+                 hem uit als je tikjes hoort. Houd de muis erop voor uitleg. Wijzigen \
+                 onderbreekt het geluid heel even.",
             );
             let mut e = sh.config.experiments;
             let mut changed = false;
-            for info in crate::experiments::LIST {
+            let in_groups = crate::experiments::GROUPS.iter().flat_map(|g| {
+                let list = crate::experiments::LIST.iter();
+                list.filter(move |i| i.group == *g)
+            });
+            let mut group = "";
+            for info in in_groups {
+                if info.group != group {
+                    group = info.group;
+                    ui.add_space(4.0);
+                    ui.strong(group);
+                }
                 let mut on = (info.get)(&e);
                 if ui
                     .checkbox(&mut on, info.label)
@@ -843,6 +885,9 @@ fn stats_text(sh: &Shell) -> String {
             r.state.version.as_str()
         };
         out.push_str(&format!("Versie andere pc: {v}\n"));
+    }
+    if let Some(line) = &sh.snapshot.conversation {
+        out.push_str(&format!("Dit gesprek: {line}\n"));
     }
     if let CompareView::Done(o) = &sh.snapshot.compare {
         out.push_str(&o.report());

@@ -48,17 +48,21 @@ Het artifact bevat twee bestanden uit dezelfde code:
 
 **Instellingen op afstand:** in het instellingenvenster staat het tabblad **Andere pc** met, zodra de pc's verbonden zijn, de schuiven, apparaten, lage-latency modus en live statistieken van de andere pc. Wijzigen kan alleen als op die pc het vinkje **Op afstand → Andere pc mag mijn instellingen wijzigen** aan staat (standaard aan). Een wijziging wordt op die pc opgeslagen en daar gemeld.
 
+**Hoor jezelf:** knop op het tabblad **Basis**. Je hoort 20 seconden je eigen microfoon zoals de ander hem krijgt (na bromfilter en gate), handig om de gevoeligheid alleen in te stellen.
+
+**Ruis dempen (experiment):** tabblad **Geavanceerd**, Experimenten, groep "Minder ruis", op de pc met de ruizige microfoon. Voegt geen merkbare vertraging toe (0,02 ms), maar is alleen met nagebootste spraak gemeten.
+
 **Automatisch vergelijken:** knop op het tabblad **Geavanceerd**. Probeert de experimenten die op die pc vertraging kunnen schelen na elkaar en laat de andere pc telkens de echte rondetijd meten (2 à 3 minuten). Druk hem in op de pc met de traagste headset en houd intussen de microfoon van die headset tegen de eigen oorschelp. De knop zet zelf niets blijvend aan.
 
 **Na een fout:** crasht LocalVoice, dan staat de oorzaak in het logbestand (regel `CRASH:`) en start het zichzelf opnieuw.
 
-**Logbestand:** `%APPDATA%\LocalVoice\localvoice.log` (max 1 MB, daarna `localvoice.log.1`). Bevat start, gekozen apparaten, verbindingen, meldingen, elke tik/underrun/verlies met tijdstip, en elke minuut de statistieken. In het instellingenvenster: **Geavanceerd → Statistieken → Logmap openen** en **Statistieken kopiëren**.
+**Logbestand:** `%APPDATA%\LocalVoice\localvoice.log` (max 1 MB, daarna `localvoice.log.1`). Bevat start, gekozen apparaten, verbindingen, meldingen, elke tik/underrun/verlies met tijdstip, elke minuut de statistieken en na elk gesprek een samenvatting (`Gesprek: ...`). In het instellingenvenster: **Geavanceerd → Statistieken → Logmap openen** en **Statistieken kopiëren**.
 
 Instellingen en de koppeling staan in `%APPDATA%\LocalVoice\` (`config.toml`, `identity.key` versleuteld met DPAPI).
 
 ### Eerste keer koppelen
 
-1. Start `LocalVoice.exe` op beide pc's (Windows-firewall: **Toestaan**) en open het venster via het tray-icoon.
+1. Start `LocalVoice.exe` op beide pc's (Windows-firewall: **Toestaan**); het venster opent vanzelf.
 2. Klik op één pc op **Koppelen** en op de andere binnen 60 s ook. Beide tonen dezelfde 4-cijferige code → op beide bevestigen.
 3. Daarna verbinden ze automatisch bij elke start.
 
@@ -98,6 +102,8 @@ src/
   crypto.rs, crypto/ X25519-identiteit, Noise XX (koppelen + code), Noise KK (sessie), AEAD, replay-venster
   measure.rs, roundtrip.rs   rondetijd meten met chirps
   compare.rs         automatisch vergelijken van experimenten
+  denoise.rs         ruis dempen zonder vertraging (experiment)
+  tally.rs           samenvatting per gesprek
   playout.rs         jitterbuffer-sturing, resampler, klokdrift-regelaar, verlies-maskering
   jitter.rs          jitterbuffer (volgorde, verlies, te laat, dubbel)
   gate.rs            noise gate + slimme demping (echo van partner)

@@ -234,12 +234,18 @@ pub struct UiSnapshot {
     pub pairing: PairingState,
     /// No discovery packets for 10 s: offer "Firewall-regel toevoegen".
     pub firewall_suspected: bool,
+    /// Windows' privacy settings keep the microphone closed.
+    pub mic_blocked: bool,
     /// Settings, devices and live numbers of the other PC (while connected).
     pub remote: Option<RemoteView>,
     /// "Rondetijd meten" started on this PC.
     pub round_trip: RoundTripView,
     /// The other PC is measuring and our mic is ungated: "Meting bezig".
     pub measuring_here: bool,
+    /// Summary of this conversation ([`crate::tally`]), after half a minute.
+    pub conversation: Option<String>,
+    /// "Hoor jezelf" is on.
+    pub hearing_self: bool,
     /// Measuring for the other PC's comparison: chirps instead of our voice.
     pub helping: bool,
     /// "Automatisch vergelijken" on this PC.
@@ -260,6 +266,9 @@ pub enum CompareView {
 /// Dutch text shown on the measured PC while its gate is open.
 pub const MEASURING_HERE: &str =
     "Meting bezig: de andere pc meet de rondetijd (microfoon max. 10 s open)";
+
+/// How long "Hoor jezelf" lasts, seconds.
+pub const HEAR_SELF_S: u64 = 20;
 
 /// Dutch text on the PC that sends the chirps for the other's comparison.
 pub const HELPING: &str =
@@ -354,9 +363,12 @@ impl Default for UiSnapshot {
             out_name: String::new(),
             pairing: PairingState::Idle,
             firewall_suspected: false,
+            mic_blocked: false,
             remote: None,
             round_trip: RoundTripView::Idle,
             measuring_here: false,
+            conversation: None,
+            hearing_self: false,
             helping: false,
             compare: CompareView::Idle,
         }
@@ -437,6 +449,8 @@ pub enum UiCommand {
     StopCompare,
     /// "Bromfilter" (mic high-pass) on/off.
     SetHighPass(bool),
+    /// "Hoor jezelf" on or off (switches itself off after [`HEAR_SELF_S`]).
+    HearSelf(bool),
     /// The "Andere pc" section is visible: keep its level meter coming.
     /// Sent about once a second while shown.
     WatchRemoteLevels,
@@ -588,9 +602,21 @@ pub fn pairing_seconds_left(elapsed: std::time::Duration) -> u32 {
     (window.saturating_sub(elapsed).as_secs_f32().ceil() as u32).max(1)
 }
 
+/// The error of a microphone that Windows' privacy settings keep closed
+/// (E_ACCESSDENIED): plugging in the headset again does not help then.
+pub fn mic_blocked(e: &str) -> bool {
+    e.starts_with("Capture") && e.to_ascii_lowercase().contains("0x80070005")
+}
+
 /// Dutch text for a sound device that does not open ("Capture: ..." /
 /// "Render: ..." from the audio backend).
 pub fn audio_error_text(e: &str) -> String {
+    if mic_blocked(e) {
+        return "Geen geluid: Windows geeft apps geen toegang tot de microfoon. Zet in de \
+                privacy-instellingen van Windows \"Bureaublad-apps toegang geven tot je \
+                microfoon\" aan."
+            .into();
+    }
     let what = if e.starts_with("Capture") {
         "de microfoon kan niet worden geopend"
     } else if e.starts_with("Render") {
@@ -774,6 +800,8 @@ impl MockSim {
                 AudioDevice::new("{mock-out-1}", "Hoofdtelefoon (USB-headset)"),
                 AudioDevice::new("{mock-out-2}", "Luidsprekers (Realtek Audio)"),
             ],
+            conversation: Some("1 u 12 min, vertraging gem. 21 ms (19-34), geen haperingen".into()),
+            compare: CompareView::Done(crate::compare::Outcome::demo()),
             ..UiSnapshot::default()
         };
         MockSim {
@@ -868,6 +896,7 @@ impl MockSim {
             | UiCommand::StartCompare
             | UiCommand::StopCompare
             | UiCommand::SetHighPass(_)
+            | UiCommand::HearSelf(_)
             | UiCommand::WatchRemoteLevels => {}
         }
     }
@@ -1309,6 +1338,10 @@ mod tests {
         };
         assert!(text.contains("microfoon") && text.contains("weg"), "{text}");
         assert!(audio_error_text("Render: x").contains("koptelefoon"));
+        let blocked = "Capture: Access is denied. (0x80070005)";
+        assert!(mic_blocked(blocked) && audio_error_text(blocked).contains("privacy"));
+        assert!(!mic_blocked("Render: Access is denied. (0x80070005)"));
+        assert!(!mic_blocked("Capture: (0x88890004)"));
         // Without an audio problem: as before.
         assert!(matches!(
             st(Connected, None, Some("versie"), Some("melding")),

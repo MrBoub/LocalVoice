@@ -14,7 +14,7 @@
 set -u
 REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 W=${LAB_DIR:-/tmp/localvoice-lab}
-OUT=$REPO/target/gnu/x86_64-pc-windows-gnu/debug
+OUT=${OUT:-$REPO/target/gnu/x86_64-pc-windows-gnu/debug} # or .../release
 export PULSE_SERVER=unix:$W/pulse.sock
 mkdir -p "$W"
 

@@ -30,3 +30,11 @@
 - Evidence: lab run of the button from start to table; `tests/compare.rs`; planted panic in the lab: reconnected after 3 s, second crash shortly after gives a message instead of a loop.
 - Lesson: in the simulation two identical runs differed by 8 ms (one dropout right after a restart makes the buffer larger for minutes). The first version of the button called a winner anyway; now a gain must exceed that difference.
 - Decision: experiments are never switched on by the comparison itself, only by a click afterwards.
+
+### 03:00 B14, B15, B19-B25 — Self-listening, noise without delay, CI build in the lab → done
+- Change: "Hoor jezelf"; experiment `noise_expander` (dynamic equaliser, 0.02 ms); plain experiment labels; limiter; privacy message; summary per conversation; window opens until paired; version id.
+- Evidence: synthetic Dutch speech (espeak-ng) with three kinds of noise at two levels: steady noise -11 to -12 dB, between words -5 to -9 dB, voice -0.1 dB. First version only reached -0.7 dB: peaks were compared with a floor that was statistically too low.
+- Discovery round (performance, latency, observability, portability): one wrong lead (B26), noted so nobody follows it again.
+- CI on 983ec71 green, including `tests/exe_resources.rs` on Windows; its exe runs in the lab.
+- Found by the full check: with every experiment named in it, the status message to the other PC came within 94 bytes of its limit. It now only names what is on (test: all of them on still fits).
+- Full check green (lib 247, 7 integration files, harness 110 s, roundtrip 5). The container restarted at 02:59; nothing lost, the lab has to be started again.

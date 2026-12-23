@@ -132,3 +132,36 @@ fn beacon_of_another_version_is_reported() {
     assert_ne!(PROTOCOL_VERSION, 1);
     e.stop();
 }
+
+/// Loudest 100 ms of what the headset played during `time`, dBFS.
+fn heard(be: &SimBackend, time: Duration) -> f32 {
+    let from = be.recording.lock().unwrap().samples.len();
+    std::thread::sleep(time);
+    let rec = be.recording.lock().unwrap();
+    rec.samples[from..]
+        .chunks(4800)
+        .map(|c| c.iter().map(|s| (*s as f32 / 32768.0).powi(2)).sum::<f32>() / c.len() as f32)
+        .fold(-120.0, |best, p| best.max(10.0 * p.max(1e-12).log10()))
+}
+
+/// "Hoor jezelf": our own mic comes back in our own headset, also when
+/// muted and without the other PC, and stops by itself.
+#[test]
+fn hear_yourself_and_stop() {
+    // Tones with pauses: a steady tone would be learned as noise.
+    let voice = localvoice::harness::GatedSine::default();
+    let dev = |n| SimDevice::new(n, 480, 0.0);
+    let be = SimBackend::new(dev("mic"), dev("out"), Box::new(voice));
+    let e = engine(&be);
+    e.set_muted(true);
+    std::thread::sleep(Duration::from_millis(700));
+    assert!(heard(&be, Duration::from_millis(400)) < -100.0, "not asked");
+    e.hear_self(Duration::from_millis(1200));
+    assert!(e.hearing_self());
+    let level = heard(&be, Duration::from_millis(1000));
+    assert!(level > -30.0, "{level}");
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(!e.hearing_self());
+    assert!(heard(&be, Duration::from_millis(400)) < -100.0, "stopped");
+    e.stop();
+}

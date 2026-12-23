@@ -85,7 +85,7 @@ pub fn variants(s: &Setup) -> Vec<Variant> {
     let lattice = gcd(s.remote_period, s.render_period) < s.remote_period.min(s.render_period);
     if late {
         list.push(Variant {
-            label: "Laat schrijven",
+            label: "Later afleveren",
             experiments: Experiments {
                 nova_shared_late_write: true,
                 ..off
@@ -95,7 +95,7 @@ pub fn variants(s: &Setup) -> Vec<Variant> {
     if lattice {
         list.push(Variant {
             label: if late {
-                "Laat schrijven + kleinere reserve"
+                "Later afleveren + kleinere reserve"
             } else {
                 "Kleinere reserve"
             },
@@ -108,7 +108,7 @@ pub fn variants(s: &Setup) -> Vec<Variant> {
     }
     if !s.render_exclusive {
         list.push(Variant {
-            label: "Zonder Windows-effecten (RAW)",
+            label: "Zonder Windows-effecten",
             experiments: Experiments {
                 nova_shared_raw: true,
                 ..off
@@ -175,6 +175,26 @@ pub struct Outcome {
 }
 
 impl Outcome {
+    /// Example values for the UI demo.
+    pub fn demo() -> Self {
+        let setup = Setup {
+            render_exclusive: false,
+            render_period: 480,
+            remote_period: 144,
+        };
+        let ms = [82.4, 75.1, 73.0, 81.9, 82.9];
+        let rows = variants(&setup).into_iter().zip(ms);
+        Outcome::new(
+            rows.map(|(variant, ms)| Row {
+                variant,
+                ms: Some(ms),
+                spread_ms: 0.8,
+                glitches: 0,
+            })
+            .collect(),
+        )
+    }
+
     fn new(rows: Vec<Row>) -> Self {
         let off = Experiments::default();
         let bases: Vec<&Row> = rows
@@ -385,7 +405,9 @@ impl Comparison {
         let settle = self.settle.as_secs_f32();
         let this = match self.phase {
             Phase::Settle { since } => {
-                settle - now.saturating_duration_since(since).as_secs_f32() + MEASURE_S
+                // Longer than planned if the delay does not stand still yet.
+                let settled = now.saturating_duration_since(since).as_secs_f32();
+                (settle - settled).max(1.0) + MEASURE_S
             }
             Phase::Asked { since } => {
                 MEASURE_S - now.saturating_duration_since(since).as_secs_f32()
@@ -638,9 +660,9 @@ mod tests {
             labels(PC2),
             [
                 "Alles uit",
-                "Laat schrijven",
-                "Laat schrijven + kleinere reserve",
-                "Zonder Windows-effecten (RAW)",
+                "Later afleveren",
+                "Later afleveren + kleinere reserve",
+                "Zonder Windows-effecten",
                 "Alles uit (controle)"
             ]
         );

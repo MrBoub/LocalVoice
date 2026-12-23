@@ -8,6 +8,7 @@ pub mod cli;
 pub mod compare;
 pub mod config;
 pub mod crypto;
+pub mod denoise;
 pub mod engine;
 pub mod experiments;
 pub mod filter;
@@ -23,6 +24,7 @@ pub mod playout;
 pub mod protocol;
 pub mod remote;
 pub mod roundtrip;
+pub mod tally;
 #[cfg(windows)]
 pub mod ui;
 pub mod ui_model;

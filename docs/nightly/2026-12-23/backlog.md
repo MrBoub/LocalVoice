@@ -1,6 +1,6 @@
 # Backlog — nachtrun 2026-12-23
 
-Lens usage this run: performance 0 · latency 0 · robustness 2 · tests 1 · observability 0 · ux 2 · field 1 · prior-art 0 · deps 0 · security 0 · simplify 0 · roadmap 1 · instruments 1 · portability 0
+Lens usage this run: performance 1 · latency 1 · robustness 2 · tests 1 · observability 1 · ux 2 · field 1 · prior-art 0 · deps 0 · security 0 · simplify 0 · roadmap 1 · instruments 1 · portability 1
 
 Status: `ready` · `doing` · `done` · `parked` · `dropped`
 
@@ -19,8 +19,16 @@ Status: `ready` · `doing` · `done` · `parked` · `dropped`
 | B11 | done | 9 | roadmap | U6 record the hotkey by pressing it | lab | `recording_a_hotkey` + lab (Ctrl+Shift+F9) |
 | B12 | done | 8 | roadmap | U7 name of the Windows default device | lab | lab |
 | B13 | done | 8 | instruments | automatic A/B test of the experiments, so the morning test takes one click | harness | lab: button → 4 steps → table; `tests/compare.rs`; 10 unit tests. Needs a gain larger than the spread between two identical runs |
-| B14 | ready | 7 | roadmap | U8 "Hoor jezelf" | harness | |
-| B15 | ready | 7 | field | noise during speech: zero-delay band expander as experiment (alternative to RNNoise's 10 ms) | SNR benchmark | |
+| B14 | done | 7 | roadmap | U8 "Hoor jezelf" | harness | `hear_yourself_and_stop` |
+| B15 | done | 7 | field | noise during speech: zero-delay band expander as experiment (alternative to RNNoise's 10 ms) | SNR benchmark | `src/denoise.rs`: steady noise −11 dB, between words −5 to −9 dB, voice −0.1 dB, 0.02 ms (synthetic Dutch speech) |
 | B16 | done | 7 | roadmap | I2 manifest, icon, version info | Windows CI build, lab | written by `build.rs` without a crate; `tests/exe_resources.rs` runs on Windows CI |
 | B17 | done | 6 | security | replayed session handshake can drop a live session | unit test | `tests/session_replay.rs` fails without the fix |
 | B18 | done | 16 | robustness | start failure or crash is invisible (no console) → message, log line, automatic restart | lab with a planted panic | found while the lab's port was taken; back on the air in 3 s |
+| B19 | done | 6 | ux | I4 plain experiment labels, in groups | lab | |
+| B20 | done | 12 | performance | CPU use of the real app, with and without window | lab, release build | tray only 9.5 % of one core under Wine (network + capture 6 %); window redraws 10 x/s, now 4 x/s without focus |
+| B21 | done | 12 | portability | run the release build that CI makes, not only our own | lab | found: PR builds had another version id for the same code; fixed in `build.rs` |
+| B22 | done | 9 | observability | one summary line per conversation | unit tests | `src/tally.rs` |
+| B23 | done | 9 | ux | volume above 100 % clips | distortion measured | 8 % → 0.3 % |
+| B24 | done | 8 | ux | microphone blocked by Windows' privacy settings: say so, with a button | unit test | text + `ms-settings:` button; not tested on real Windows |
+| B25 | done | 8 | ux | first start: nothing visible but a hidden tray icon → open the window until paired | lab | |
+| B26 | dropped | - | latency | network thread without MMCSS priority | - | wrong lead: it already has it (`engine.rs`, `NetThread::run`) |

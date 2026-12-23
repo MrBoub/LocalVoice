@@ -59,12 +59,17 @@ pub struct Experiments {
     /// window as long as the headroom covers it (steers on the
     /// second-lowest trough of the last 2 s).
     pub robust_trough: bool,
+    /// Capture: turns down steady room noise per frequency band while the
+    /// gate is open (`crate::denoise`), without adding delay.
+    pub noise_expander: bool,
 }
 
 /// UI description of one experiment.
 pub struct ExperimentInfo {
     /// Key in `config.toml` (`[experiments] key = true`).
     pub key: &'static str,
+    /// Heading it is listed under (one of [`GROUPS`]).
+    pub group: &'static str,
     /// Short Dutch label for the checkbox.
     pub label: &'static str,
     /// Dutch explanation (hover text), incl. what to test and the risk.
@@ -73,12 +78,21 @@ pub struct ExperimentInfo {
     pub set: fn(&mut Experiments, bool),
 }
 
+const DELAY: &str = "Minder vertraging";
+const NOISE: &str = "Minder ruis";
+const DROPOUTS: &str = "Bij haperingen";
+const RESEARCH: &str = "Uitzoekwerk voor de lage-latency modus";
+
+/// Headings in display order.
+pub const GROUPS: &[&str] = &[DELAY, NOISE, DROPOUTS, RESEARCH];
+
 /// All experiments, in display order.
 pub const LIST: &[ExperimentInfo] = &[
     // --- N3 Nova 5 ---
     ExperimentInfo {
         key: "nova_diagnose",
-        label: "Nova 5: apparaatrapport in het log",
+        group: RESEARCH,
+        label: "Apparaatrapport in het log schrijven",
         description: "Onbewezen — test op PC2. Schrijft bij elke (her)start van de audio een volledig \
             rapport van de microfoon en de uitvoer in localvoice.log (regels \"[diag]\"): naam, \
             adapter, Sonar/virtueel, mix- en apparaatformaat, perioden, RAW-ondersteuning, en per \
@@ -90,7 +104,8 @@ pub const LIST: &[ExperimentInfo] = &[
     },
     ExperimentInfo {
         key: "nova_excl_sweep",
-        label: "Nova 5: exclusive, alle formaten",
+        group: RESEARCH,
+        label: "Lage latency: alle formaten proberen",
         description: "Onbewezen — test op PC2. Alleen met Lage-latency modus aan en alleen als de \
             normale exclusive-poging mislukt: probeert elk formaat (PCM en EXTENSIBLE, andere \
             kanaalmaskers, 16/24/32-bit, float, mono/stereo, 48/96/44,1/32/16 kHz met eigen \
@@ -102,7 +117,8 @@ pub const LIST: &[ExperimentInfo] = &[
     },
     ExperimentInfo {
         key: "nova_excl_period_ladder",
-        label: "Nova 5: exclusive, grotere perioden",
+        group: RESEARCH,
+        label: "Lage latency: grotere blokken proberen",
         description: "Onbewezen — test op PC2. Alleen met Lage-latency modus aan en als exclusive op \
             de kleinste periode mislukt: probeert 4, 5, 6, 8 en 10 ms en de standaardperiode, en \
             corrigeert een te grote buffer (USB Audio 1.0-apparaten krijgen soms 8x de periode). \
@@ -113,7 +129,8 @@ pub const LIST: &[ExperimentInfo] = &[
     },
     ExperimentInfo {
         key: "nova_excl_polling",
-        label: "Nova 5: exclusive met timer (polling)",
+        group: RESEARCH,
+        label: "Lage latency: eigen timer gebruiken",
         description: "Onbewezen — test op PC2. Alleen met Lage-latency modus aan en als exclusive met \
             events mislukt: opent exclusive zonder event-callback en vult de buffer op een eigen \
             timer (elke halve periode), zoals PortAudio/Reaper dat kunnen. Risico: sommige \
@@ -123,7 +140,8 @@ pub const LIST: &[ExperimentInfo] = &[
     },
     ExperimentInfo {
         key: "nova_shared_format_sweep",
-        label: "Nova 5: gedeeld, kleinste periode per formaat",
+        group: DELAY,
+        label: "Formaat met de kleinste blokken zoeken",
         description: "Onbewezen — test op PC2. In gedeelde modus vraagt LocalVoice de toegestane \
             engine-perioden op voor meerdere formaten (mixformaat, apparaatformaat, 16-bit, float, \
             mono/stereo) en opent in het formaat met de kleinste periode. Het log toont alle \
@@ -134,7 +152,8 @@ pub const LIST: &[ExperimentInfo] = &[
     },
     ExperimentInfo {
         key: "nova_shared_raw",
-        label: "Nova 5: gedeeld in RAW-modus",
+        group: DELAY,
+        label: "Geluidseffecten van Windows overslaan",
         description: "Onbewezen — test op PC2. Opent gedeelde streams met AUDCLNT_STREAMOPTIONS_RAW: \
             Windows slaat de geluidseffecten (APO's, bijv. van SteelSeries of Windows) over. Kan de \
             latency met de verwerkingstijd van die effecten verlagen en soms een kleinere periode \
@@ -145,7 +164,8 @@ pub const LIST: &[ExperimentInfo] = &[
     },
     ExperimentInfo {
         key: "nova_shared_late_write",
-        label: "Nova 5: gedeeld, laat schrijven",
+        group: DELAY,
+        label: "Geluid later afleveren (~7 ms sneller, kans op tikjes)",
         description: "Onbewezen — test op PC2. In gedeelde modus (periode ≥ 5 ms) schrijft LocalVoice \
             het geluid niet direct na het signaal van Windows, maar 3 ms vóór de volgende ronde van \
             de audio-engine. Bij 10 ms scheelt dat ~7 ms vertraging naar de koptelefoon. Risico: \
@@ -156,7 +176,8 @@ pub const LIST: &[ExperimentInfo] = &[
     },
     ExperimentInfo {
         key: "nova_avoid_virtual",
-        label: "Nova 5: echte headset i.p.v. Sonar",
+        group: DELAY,
+        label: "SteelSeries Sonar overslaan",
         description: "Onbewezen — test op PC2. Is het gekozen (of standaard) apparaat een virtueel \
             apparaat zoals \"SteelSeries Sonar - Chat\", dan opent LocalVoice het echte \
             SteelSeries-endpoint (alleen als er precies één is). Sonar voegt eigen buffering toe en \
@@ -168,7 +189,8 @@ pub const LIST: &[ExperimentInfo] = &[
     // --- N4 software ---
     ExperimentInfo {
         key: "lattice_reserve",
-        label: "Kleinere kruisreserve bij ongelijke periodes",
+        group: DELAY,
+        label: "Kleinere reserve (~2 ms sneller, kans op tikjes)",
         description: "Jitterbuffer: bij ongelijke mic- en koptelefoonperiodes (bijv. 3 ms mic → 10 ms koptelefoon) \
             houdt de buffer geen hele mic-periode extra reserve aan, maar alleen de ggd van beide periodes \
             (1 ms bij 3 ↔ 10 ms). Model: ~2 ms minder in de richting PC1→PC2. Geen effect bij gelijke periodes. \
@@ -178,7 +200,8 @@ pub const LIST: &[ExperimentInfo] = &[
     },
     ExperimentInfo {
         key: "stat_headroom",
-        label: "Statistische headroom",
+        group: DROPOUTS,
+        label: "Sneller terug naar kort na een hapering",
         description: "Jitterbuffer: de extra reserve na dips (draadloze mic, haperingen) volgt de dips van de \
             laatste minuten: de grootste van de laatste 30 s of de op-één-na-grootste van de laatste 5 min. \
             Eén losse dip kost dan geen uur extra vertraging meer. Risico: meer tikjes als grote dips \
@@ -188,7 +211,8 @@ pub const LIST: &[ExperimentInfo] = &[
     },
     ExperimentInfo {
         key: "robust_trough",
-        label: "Losse dips negeren in de regelaar",
+        group: DROPOUTS,
+        label: "Eén losse hapering negeren",
         description: "Jitterbuffer: een losse dip (bijv. een gat in de draadloze mic) die binnen de headroom \
             valt, laat de klokregelaar de buffer niet meer extra vullen; die reserve is er al. \
             Model: ~2 ms minder vertraging met radio-gaten, geen effect zonder headroom. \
@@ -196,18 +220,35 @@ pub const LIST: &[ExperimentInfo] = &[
         get: |e| e.robust_trough,
         set: |e, v| e.robust_trough = v,
     },
+    ExperimentInfo {
+        key: "noise_expander",
+        group: NOISE,
+        label: "Minder ruis terwijl je praat",
+        description: "Werkt op jouw microfoon: de ander hoort het verschil. Zolang de gate open staat gaat \
+            het geruis van de kamer mee. Dit zet elke toonhoogte waar op dat moment geen stem zit tot 12 dB \
+            zachter. Kost geen extra vertraging (RNNoise: 10 ms). Simulatie: ruis tussen woorden 7 tot 9 dB \
+            zachter, stem onveranderd. Helpt niet tegen toetsenbord of muisklikken. Risico: de stem kan bij \
+            veel ruis iets doffer klinken.",
+        get: |e| e.noise_expander,
+        set: |e, v| e.noise_expander = v,
+    },
 ];
 
 impl Experiments {
-    /// "key=aan, key2=uit" — for the log and "Statistieken kopiëren".
+    /// The keys that are on, "a, b", or "geen": for the log, "Statistieken
+    /// kopiëren" and the other PC. Only what is on: with every key in it the
+    /// status message to the other PC outgrew its packet.
     pub fn summary(&self) -> String {
-        if LIST.is_empty() {
-            return "geen".into();
+        let on: Vec<&str> = LIST
+            .iter()
+            .filter(|e| (e.get)(self))
+            .map(|e| e.key)
+            .collect();
+        if on.is_empty() {
+            "geen".into()
+        } else {
+            on.join(", ")
         }
-        LIST.iter()
-            .map(|e| format!("{}={}", e.key, if (e.get)(self) { "aan" } else { "uit" }))
-            .collect::<Vec<_>>()
-            .join(", ")
     }
 
     /// Switches on the experiments named in `LOCALVOICE_EXPERIMENTS`
@@ -252,6 +293,13 @@ impl Experiments {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_experiment_is_shown_somewhere() {
+        for info in LIST {
+            assert!(GROUPS.contains(&info.group), "{}", info.key);
+        }
+    }
 
     #[test]
     fn defaults_are_all_off() {

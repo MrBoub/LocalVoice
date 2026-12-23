@@ -13,28 +13,16 @@ recommended order are already built on `claude/nightly-2026-11-18`:
 Built in the night run of 23 December 2026:
 - U4 (three pages), I1 (orange only for warnings) and I3 (window height);
 - U6 (record the hotkey) and U7 (name of the default device);
-- I2 (icon, version info and manifest, written by `build.rs`).
+- I2 (icon, version info and manifest, written by `build.rs`);
+- I4 (plain experiment labels in groups) and U8 ("Hoor jezelf").
 
 This file holds what is still open, in the suggested order. IDs match the scan report.
 
 ## Open
 
-### I4 — Experiment labels and version
-**Problem:** the experiment labels are jargon ("Kleinere kruisreserve bij ongelijke periodes"). The version is now shown at the bottom of the window.
-
-**Proposal:**
-- one sentence per experiment saying what you might hear or notice;
-- move the technical description to the hover text.
-
-### U8 — "Hoor jezelf" test button
-**Problem:** testing your mic or the gate is only possible with the other person present or via `--loopback` in the CLI.
-
-**Proposal:**
-- a button that plays the mic after the gate on your own headset for 10 s, using the same render path as the partner audio;
-- the meter shows what happens at the same time;
-- it stops automatically and shows "Test loopt" in the tray.
-
 ### F1b — Noise suppression (RNNoise) as an experiment
+**Status:** first try the experiment `noise_expander` (23 December 2026): no added delay, 7–9 dB less noise between words in simulation. RNNoise only makes sense if keyboard noise turns out to be the problem.
+
 **Problem:** the Bromfilter only removes rumble. Noise that falls in the voice band while someone talks still goes through (keyboard, fan hiss).
 
 **Proposal:**

@@ -33,9 +33,10 @@ use crate::platform::power::{SystemEvent, SystemWatcher};
 use crate::platform::{autostart, crash, firewall};
 use crate::protocol::{Fingerprint, PROTOCOL_VERSION};
 use crate::remote::{self, RemoteDevices, RemoteLevels, RemoteMsg, RemoteState, RemoteStats};
+use crate::tally::Tally;
 use crate::ui_model::{
-    engine_link, AudioDevice, CompareView, EngineEvent, EngineSide, EngineStats, PairingPrompt,
-    PairingState, RemoteView, RoundTripView, UiCommand, UiSnapshot,
+    self, engine_link, AudioDevice, CompareView, EngineEvent, EngineSide, EngineStats,
+    PairingPrompt, PairingState, RemoteView, RoundTripView, UiCommand, UiSnapshot,
 };
 
 /// Wait this long after the last power/IP event before reconnecting.
@@ -237,6 +238,9 @@ struct Control {
     last_link: Option<LinkStatus>,
     last_notice: Option<String>,
     last_minute: Instant,
+    /// This conversation so far, and when it was last updated.
+    tally: Tally,
+    tally_at: Instant,
     backend: WasapiBackend,
     side: EngineSide,
     last_paired: Option<[u8; 32]>,
@@ -324,6 +328,8 @@ impl Control {
             last_link: None,
             last_notice: None,
             last_minute: Instant::now(),
+            tally: Tally::default(),
+            tally_at: Instant::now(),
             backend,
             side,
             last_paired: paired,
@@ -402,6 +408,7 @@ impl Control {
             self.compare_tick();
             thread::sleep(Duration::from_millis(100));
         }
+        self.close_tally();
         let helping = self.helper.take().map(|h| h.initiator);
         for mut init in self.initiator.take().into_iter().chain(helping) {
             init.cancel(&self.engine);
@@ -631,6 +638,7 @@ impl Control {
     }
 
     fn apply_experiments(&mut self, e: crate::experiments::Experiments) {
+        self.close_tally();
         crate::logfile::line(format!("Experimenten: {}", e.summary()));
         self.engine.set_experiments(e);
         self.backend.experiments = e;
@@ -891,6 +899,11 @@ impl Control {
             UiCommand::MeasureRoundTrip => self.start_measurement(),
             UiCommand::StartCompare => self.start_comparison(),
             UiCommand::StopCompare => self.stop_comparison(CompareView::Idle),
+            UiCommand::HearSelf(on) => self.engine.hear_self(if on {
+                Duration::from_secs(ui_model::HEAR_SELF_S)
+            } else {
+                Duration::ZERO
+            }),
             UiCommand::SetHighPass(on) => {
                 crate::logfile::line(format!("Bromfilter: {}", if on { "aan" } else { "uit" }));
                 self.local.high_pass = on;
@@ -920,8 +933,28 @@ impl Control {
     /// Copies engine state into the UI snapshot and emits one-shot events.
     /// Writes state changes and glitches to the log file, plus a stats
     /// line every minute. Runs on the control thread at 10 Hz.
+    /// Writes the summary of the conversation (or of the part with the
+    /// settings used until now) to the log and starts a new one.
+    fn close_tally(&mut self) {
+        let t = std::mem::take(&mut self.tally);
+        if !t.is_short() {
+            crate::logfile::line(format!(
+                "Gesprek: {} | experimenten: {}",
+                t.line(),
+                self.backend.experiments.summary()
+            ));
+        }
+    }
+
     fn log_changes(&mut self, st: &EngineState, snap: &crate::engine::Snapshot) {
         let log = crate::logfile::line;
+        let step = std::mem::replace(&mut self.tally_at, Instant::now()).elapsed();
+        if st.link == LinkStatus::Connected {
+            let glitches = snap.underruns + snap.concealed;
+            self.tally.add(step, snap.latency_ms(), glitches);
+        } else {
+            self.close_tally();
+        }
         if self.last_link != Some(st.link) {
             log(format!(
                 "Verbinding: {:?} (pc {})",
@@ -1075,6 +1108,8 @@ impl Control {
             ..EngineStats::default()
         };
         let helping = self.helper.is_some();
+        let conversation = (!self.tally.is_short()).then(|| self.tally.line());
+        let hearing_self = self.engine.hearing_self();
         self.side.update(|s| {
             s.mic_name = open_name(&st.capture).into();
             s.out_name = open_name(&st.render).into();
@@ -1083,8 +1118,11 @@ impl Control {
             s.stats = stats;
             s.pairing = pairing;
             s.firewall_suspected = st.firewall_hint;
+            s.mic_blocked = st.audio_error.as_deref().is_some_and(ui_model::mic_blocked);
             s.measuring_here = measuring_here;
             s.helping = helping;
+            s.conversation = conversation;
+            s.hearing_self = hearing_self;
         });
     }
 }

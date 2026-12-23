@@ -160,6 +160,9 @@ pub fn run_ui(engine: impl EngineHandle + 'static, config_path: PathBuf) -> Resu
         form: settings::Form::default(),
         engine: Box::new(engine),
         commands,
+        // Nothing to do without pairing, and Windows tends to hide new tray
+        // icons: show the window until that is done.
+        open_settings: config.paired_peer.is_none(),
         config,
         config_path,
         dirty_since: None,
@@ -169,7 +172,6 @@ pub fn run_ui(engine: impl EngineHandle + 'static, config_path: PathBuf) -> Resu
         events: ev_rx,
         notice: None,
         info: None,
-        open_settings: false,
         settings_open: false,
         focus_settings: false,
         settings_error: None,
