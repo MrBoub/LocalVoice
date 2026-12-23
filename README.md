@@ -80,7 +80,7 @@ Instellingen en de koppeling staan in `%APPDATA%\LocalVoice\` (`config.toml`, `i
 
 Zonder venster (console-variant):
 
-1. Op beide pc's: `.\LocalVoice.exe --console --pair` (Windows-firewall: **Toestaan**).
+1. Op beide pc's: `.\LocalVoiceCli.exe --console --pair` (Windows-firewall: **Toestaan**).
 2. Beide tonen dezelfde 4-cijferige code → op beide `j` + Enter.
 3. Daarna verbinden ze automatisch bij elke start (`--console` of de tray-app).
 
@@ -117,6 +117,7 @@ src/
   conceal.rs         gaten in de stem opvullen (experiment)
   denoise.rs         ruis dempen zonder vertraging (experiment)
   tally.rs           samenvatting per gesprek
+  stalls.rs          tellen waar het hapert (microfoon, koptelefoon, pakketten)
   playout.rs         jitterbuffer-sturing, resampler, klokdrift-regelaar, verlies-maskering
   jitter.rs          jitterbuffer (volgorde, verlies, te laat, dubbel)
   gate.rs            noise gate + slimme demping (echo van partner)

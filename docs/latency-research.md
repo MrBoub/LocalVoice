@@ -297,3 +297,18 @@ Alle tikjes en gaten vallen in runs waarin de VM threads 7+ ms te laat wekte. He
   | 2,67 ms ↔ 2,67 ms | 13,3 ms | 11,2 / 10,3 ms |
 
   Hier zit de winst in `lean_reserve`; de `nova_*`-experimenten doen iets met echte Windows-apparaten en tellen in deze test niet mee. Met `short_clicks` aan vindt deze test zijn tonen niet: hij zoekt een begin dat binnen 1 ms van stil naar luid gaat, en die fade-in duurt dan met opzet 10 ms. De rondetijdmeting in de app gaat om de gate heen en werkt wel (`tests/roundtrip.rs`, alles aan: 5 van 5).
+
+- **Vóór en na de nacht van 23-12-2026.** Hetzelfde model en dezelfde opstelling als bij de gebruiker, met de code van `978cea8` (vóór) en van nu. Klokverschil 60 ppm, per regel 4 x een half uur; "hapert" = de microfoon levert tot 15 ms te laat. Gemiddelde vertraging, met tussen haakjes de gaten per uur:
+
+  | Richting | Microfoon | Vóór | Nu, standaard | Nu, met `lean_reserve` |
+  |---|---|---|---|---|
+  | PC1 → PC2 | hapert niet | 19,9 ms (0) | 19,9 ms (0) | 16,8 ms (0) |
+  | | elke 60 s | 28,6 ms (7) | 28,2 ms (6) | 17,6 ms (40) |
+  | | elke 5 s | 31,7 ms (4) | 30,9 ms (3) | 25,4 ms (102) |
+  | | elke 2 s | 33,4 ms (4) | 32,4 ms (3) | 28,0 ms (104) |
+  | PC2 → PC1 | hapert niet | 12,5 ms (0) | 12,5 ms (0) | 10,1 ms (17) |
+  | | elke 60 s | 23,5 ms (5) | 22,8 ms (5) | 11,2 ms (66) |
+  | | elke 5 s | 27,1 ms (2) | 25,2 ms (0) | 22,1 ms (108) |
+  | | elke 2 s | 28,7 ms (1) | 26,8 ms (2) | 24,3 ms (57) |
+
+  De gaten van `lean_reserve` worden opgevuld met stem; die van de andere kolommen zijn stilte. Niet in deze tabel: na elke herstart van het geluid op de ene pc hield de andere tot 20 ms extra vertraging over (buffer 4,0 → 21,9 ms na 0,8 s stilte). Dat is nu 0.

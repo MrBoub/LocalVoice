@@ -111,3 +111,7 @@
 - `compares_on_the_users_kind_of_pcs`: two of three measurements were "not reliable" on the Windows runner, with 3 hiccups in the third. Same commit, second run: passed. Locally 5 of 5, also with the processor fully busy. Treated as a busy runner, **not proven**; test unchanged, failed job started again.
 - Looking into it showed that B47 mattered here too: each step of the comparison restarts the sound, so the old version added delay with every step and could favour the wrong setting. The control measurement drifted up to 12 ms, now at most 2.2 ms. The spread within one measurement became a little larger (0.8 → 1.2 ms on average, limit 8).
 - Heavily overloaded (14 busy loops on 4 cores), 4 runs each: both versions pass 4 of 4. Difference between first and last: old 16.6 / 15.4 / 12.8 / 5.4 ms, new 4.6 / 5.4 / 6.9 / 2.5 ms. CI on the next commit (`bb789e1`): both runs green.
+
+### 08:57 B50 — Before and after, side by side → done
+- By default and with a mic that does not stutter **nothing got faster tonight**. The gains are in what happens around hiccups and restarts, and in the experiments. Goes into the report like that.
+- README: console pairing named the wrong exe; `stalls.rs` added.
