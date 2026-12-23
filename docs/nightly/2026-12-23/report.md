@@ -2,7 +2,8 @@
 
 **Status:** klaar · **Branch:** `claude/nightly-2026-11-18` · **Basis:** `978cea8` · **PR:** [LocalVoice PR 11 (concept)](https://github.com/MrBoub/LocalVoice/pull/11)
 **Looptijd:** 01:35–10:00 · **Items:** 48 klaar, 3 afgevallen, 0 geparkeerd · **Omvang:** 53 bestanden, +6500 / −560 regels
-**Build:** [LocalVoice van CI-run op `bb789e1`](https://github.com/MrBoub/LocalVoice/actions/runs/51276616061/artifacts/17638114455) (laatste codewijziging; daarna alleen documentatie)
+**Pagina met grafiek en luisterfragmenten (privé):** https://claude.ai/artifact/DZD9DYd3zehDLA5pWUb2vc
+**Build:** [LocalVoice van CI-run op `bb789e1`](https://github.com/MrBoub/LocalVoice/actions/runs/51276616061/artifacts/17638114455) (laatste wijziging in de app; daarna alleen een test en documentatie)
 
 > **Werk beide pc's tegelijk bij.** Terug: de [vorige build (`978cea8`)](https://github.com/MrBoub/LocalVoice/actions/runs/44275996376/artifacts/14413869792). Instellingen en koppeling blijven staan.
 
@@ -61,7 +62,7 @@ Alle geluidsexperimenten samen kosten 3 % van één processorkern extra (15,6 �
 
 - **B37 heeft een keerzijde.** Haperen threads langer dan 20 ms, dan zijn er in het model meer onderbrekingen: 37 → 69 per uur bij een hapering van 30 ms elke 10 s. Hoor je na de update juist méér onderbrekingen, dan is dit de eerste verdachte.
 - **B4 leert trager.** De gate heeft ongeveer 5 s in plaats van 3 s nodig om te wennen. In een druk begin komt in de eerste 2 s meer van de stem van de ander door (86 % in plaats van 53 %).
-- **Eén rode CI-run.** Op `b036d29` faalde de vergelijktest één keer. Dezelfde commit slaagde in de andere run, de gefaalde run slaagde bij opnieuw starten, en de commit erna slaagde in beide. Lokaal slaagde hij 9 van de 9 keer, ook overbelast. Waarschijnlijk een drukke CI-machine, niet bewezen.
+- **Twee rode CI-runs**, op `b036d29` (vergelijktest) en `05d496e` (rondetijdtest, alleen documentatie gewijzigd). De andere run op dezelfde commit slaagde beide keren. In de tweede stond de bouwserver aantoonbaar 531 ms stil. Omdat ze vlak na B47 kwamen, heb ik nagegaan of die de oorzaak was. Dat is niet zo: met bevriezingen van 60 ms slaagt de vergelijktest met de oude code 1 van de 4 keer en met de nieuwe 4 van de 4. De tests zijn niet aangepast en kunnen dus vaker rood worden als de bouwserver hapert.
 - **Procesfout van mij.** `703614b` is gepusht terwijl de harnas-test in die ronde was mislukt; mijn script keek daar niet naar. Nu wel. 14 keer afwisselend vergeleken: 2 keer een hapering met de oude code, 3 keer met de nieuwe. Latere volledige controles waren groen.
 
 ## Testprotocol (± 20 minuten, daarna gewoon gamen)

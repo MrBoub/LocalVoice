@@ -118,3 +118,9 @@
 - The failed job on `b036d29`, started again: green. So of the first four runs with that code three passed at once and one at the second try.
 
 ### 09:03 B51 — Test for the sending side of B47 → done
+
+### 09:14 Second red CI run: is B47 to blame? → no
+- `05d496e` (push run, documentation only): `round_trip_matches_simulated_chain` lost 2 of 5 chirps; the log shows a thread waking **531 ms** late. The PR run of the same commit passed.
+- Before `b036d29` every run of the night was green at the first try, after it 2 of 7 were red, so "busy runner" was not good enough. Test: `tests/compare.rs` of before and after B47, the whole process frozen every 7 s, 4 runs each. Frozen for 60 ms: old 1 of 4 passed, new 4 of 4. Frozen for 500 ms: old 1 of 4, new 3 of 4. The new code copes better; the tests cannot stand a runner that stops. Tests unchanged, failed job started again.
+
+### 09:15 Wrap-up
