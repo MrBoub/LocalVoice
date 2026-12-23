@@ -344,6 +344,7 @@ Audio is in CI niet echt te testen. Daarom werken we in twee lagen:
 | D55 | Voorspelling van `stat_headroom` | Schaduwberekening tijdens elk gesprek; uitkomst (ms sneller, extra tikjes) in log en venster | Of dat experiment loont hangt af van hoe vaak de eigen headset hapert; dat kan geen simulatie zeggen. In het model komt de voorspelling uit | Drift Accepted | 2026-12-23 |
 | D56 | Experiment `conceal_pitch` ("Tikjes wegwerken") | Een gat in de stem vullen door de laatste toonperiode te herhalen (als G.711 Appendix I), na 10 ms uitfaden, 3 ms overvloeien bij terugkeer. Standaard uit | Nagebootste spraak, 51 gaten: klankverschil rond een gat 10,7 dB tegen 48,8 dB met stilte; gewone spraak zonder gaten 11,0 dB. Maakt een kleinere reserve (`stat_headroom`) draaglijk | Drift Accepted | 2026-12-23 |
 | D57 | Geen extra stilte na een underrun (bugfix, standaardgedrag) | De stilte die de underrun zelf speelde heeft de buffer al bijgevuld | Model: evenveel vertraging en onderbrekingen, 62 % minder ingevoegde stilte | Drift Accepted | 2026-12-23 |
+| D58 | Experiment `lean_reserve` ("Tikjes wegwerken + kleine reserve") | Reserve = op-tien-na-grootste tekort van de laatste 5 min, gaten opvullen, regelaar negeert losse dips. Standaard uit. Voorspelling zoals D55 | Model: 6-14 ms minder vertraging bij een haperende draadloze microfoon, tegen 24-111 opgevulde gaten per uur; zonder haperingen geen verschil | Drift Accepted | 2026-12-23 |
 
 ---
 

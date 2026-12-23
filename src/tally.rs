@@ -4,6 +4,10 @@
 
 use std::time::Duration;
 
+use crate::experiments::Experiments;
+use crate::playout::Would;
+use crate::protocol::SAMPLE_RATE;
+
 /// Collects while connected; see [`Tally::line`].
 #[derive(Debug, Clone, Default)]
 pub struct Tally {
@@ -15,11 +19,11 @@ pub struct Tally {
     /// Moments with at least one dropout (one hiccup often counts several).
     dropouts: u32,
     last: Option<u64>,
-    /// Sums of the reserve now and of what `stat_headroom` would have.
+    /// Sums of the reserve now, and of what [`FORECASTS`] would have.
     reserve_sum: f64,
-    forecast_sum: f64,
+    forecast_sum: [f64; 2],
     underruns: Count,
-    dry: Count,
+    dry: [Count; 2],
 }
 
 /// Increases of a running count that may start again at zero.
@@ -42,12 +46,13 @@ impl Count {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Reserve {
     pub now_ms: f32,
-    /// With experiment `stat_headroom` (see `PlayoutStats`).
-    pub forecast_ms: f32,
     pub underruns: u64,
-    /// Would-be underruns with that experiment.
-    pub forecast_dry: u64,
+    /// With the experiments of [`FORECASTS`] (see `PlayoutStats`).
+    pub forecast: [Would; 2],
 }
+
+/// The experiments of `PlayoutStats::forecast`.
+const FORECASTS: [&str; 2] = ["stat_headroom", "lean_reserve"];
 
 /// Below this a shorter reserve is not worth mentioning.
 const WORTH_MS: f64 = 0.5;
@@ -62,7 +67,9 @@ impl Tally {
         self.time += step;
         let counts = self.time >= START_UP;
         self.underruns.add(r.underruns, counts);
-        self.dry.add(r.forecast_dry, counts);
+        for (dry, w) in self.dry.iter_mut().zip(&r.forecast) {
+            dry.add(w.dry, counts);
+        }
         let more = self.last.is_some_and(|l| glitches > l);
         self.last = Some(glitches);
         if !counts {
@@ -77,29 +84,41 @@ impl Tally {
         self.delay_sum += delay_ms as f64;
         self.readings += 1;
         self.reserve_sum += r.now_ms as f64;
-        self.forecast_sum += r.forecast_ms as f64;
+        for (sum, w) in self.forecast_sum.iter_mut().zip(&r.forecast) {
+            *sum += w.headroom as f64 * 1000.0 / SAMPLE_RATE as f64;
+        }
     }
 
-    /// What experiment `stat_headroom` would have done in this conversation;
-    /// `None` if it would not have mattered (or is on).
-    pub fn reserve_line(&self) -> Option<String> {
+    /// What a shorter reserve ([`FORECASTS`]) would have done in this
+    /// conversation; `None` if it would not have mattered. `on`: the
+    /// experiments used, because with one of these on there is no forecast.
+    pub fn reserve_line(&self, on: &Experiments) -> Option<String> {
+        if on.stat_headroom || on.lean_reserve {
+            return None;
+        }
         let n = self.readings.max(1) as f64;
-        let (now, then) = (self.reserve_sum / n, self.forecast_sum / n);
-        (now - then >= WORTH_MS).then(|| {
-            let mut text = format!(
-                "Reserve voor haperingen gem. {now:.1} ms. Met het experiment \"{}\": gem. \
-                 {then:.1} ms, dus {:.1} ms sneller, met naar schatting {} tikjes i.p.v. {}",
-                crate::experiments::label("stat_headroom"),
-                now - then,
-                self.dry.total,
-                self.underruns.total
-            );
-            if self.dry.total > self.underruns.total {
-                let fill = crate::experiments::label("conceal_pitch");
-                text.push_str(&format!(". Zet dan ook \"{fill}\" aan"));
-            }
-            text
-        })
+        let now = self.reserve_sum / n;
+        let gain = self.forecast_sum.map(|s| now - s / n);
+        if gain.iter().all(|g| *g < WORTH_MS) {
+            return None;
+        }
+        let mut text = format!(
+            "Reserve voor haperingen gem. {now:.1} ms, {} tikjes. Geschat met een experiment:",
+            self.underruns.total
+        );
+        for ((key, gain), (dry, what)) in FORECASTS
+            .iter()
+            .zip(gain)
+            .zip(self.dry.iter().zip(["tikjes", "opgevulde gaatjes"]))
+        {
+            text.push_str(&format!(
+                " \"{}\" {:.1} ms sneller, {} {what}.",
+                crate::experiments::label(key),
+                gain.max(0.0),
+                dry.total
+            ));
+        }
+        Some(text)
     }
 
     /// Nothing worth telling yet.
@@ -185,28 +204,39 @@ mod tests {
         for i in 0..6000u64 {
             let r = Reserve {
                 now_ms: 6.0,
-                forecast_ms: 2.0,
                 underruns: 7 + i / 4000,
-                forecast_dry: i / 2000,
+                forecast: [
+                    Would {
+                        headroom: 96, // 2 ms
+                        dry: i / 2000,
+                    },
+                    Would {
+                        headroom: 24,
+                        dry: i / 500,
+                    },
+                ],
             };
             t.add(STEP, 20.0, 0, r);
         }
-        let line = t.reserve_line().unwrap();
-        assert!(
-            line.contains("gem. 6.0 ms") && line.contains("4.0 ms sneller"),
-            "{line}"
-        );
-        assert!(line.contains("2 tikjes i.p.v. 1. Zet dan ook"), "{line}");
-        // Hardly any difference: not worth a line.
+        let off = Experiments::default();
+        let line = t.reserve_line(&off).unwrap();
+        assert!(line.contains("gem. 6.0 ms, 1 tikjes"), "{line}");
+        assert!(line.contains("4.0 ms sneller, 2 tikjes"), "{line}");
+        assert!(line.contains("5.5 ms sneller, 11 opgevulde"), "{line}");
+        let on = Experiments {
+            lean_reserve: true,
+            ..off
+        };
+        assert_eq!(t.reserve_line(&on), None);
+        // Hardly any reserve: not worth a line.
         let mut t = Tally::default();
         for _ in 0..6000 {
             let r = Reserve {
-                now_ms: 1.0,
-                forecast_ms: 0.8,
+                now_ms: 0.4,
                 ..Default::default()
             };
             t.add(STEP, 20.0, 0, r);
         }
-        assert_eq!(t.reserve_line(), None);
+        assert_eq!(t.reserve_line(&off), None);
     }
 }

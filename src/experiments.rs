@@ -65,6 +65,9 @@ pub struct Experiments {
     /// Playout: fills a hole in the voice with more of the same voice
     /// instead of silence (`crate::conceal`).
     pub conceal_pitch: bool,
+    /// Playout: a much smaller reserve against dropouts, because holes are
+    /// filled (includes `conceal_pitch`; goes before `stat_headroom`).
+    pub lean_reserve: bool,
 }
 
 /// UI description of one experiment.
@@ -211,6 +214,18 @@ pub const LIST: &[ExperimentInfo] = &[
             luister of het prettiger klinkt.",
         get: |e| e.conceal_pitch,
         set: |e, v| e.conceal_pitch = v,
+    },
+    ExperimentInfo {
+        key: "lean_reserve",
+        group: DROPOUTS,
+        label: "Tikjes wegwerken + kleine reserve",
+        description: "Vult gaten op zoals hierboven, en houdt daarom veel minder geluid achter de hand: \
+            zoveel dat er hooguit een paar gaatjes per minuut vallen. Grootste winst als de statistieken \
+            nu een hoge Headroom tonen (draadloze microfoon aan de andere kant); model: 6 tot 14 ms \
+            sneller. Zonder haperingen geen verschil. Zet het aan op de pc die luistert. Na een gesprek \
+            zonder dit experiment staat bij Statistieken wat het zou schelen.",
+        get: |e| e.lean_reserve,
+        set: |e, v| e.lean_reserve = v,
     },
     ExperimentInfo {
         key: "stat_headroom",

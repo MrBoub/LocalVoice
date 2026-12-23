@@ -53,3 +53,8 @@
 - Found because the test of B29 stayed below its threshold: not the threshold but the controller was wrong.
 - Two guesses of mine about the dip were wrong first (period of the test tone, cross-fade out of phase); printing the counters showed it.
 - Tried three variants in the model; the one that also drops the 1 ms reserve is 0.7 ms faster but has 80 instead of 66 dropouts, so not taken.
+
+### 04:18 B32 — Small reserve, because holes are filled → done (experiment)
+- Change: `lean_reserve`; forecast of both reserve experiments during a normal conversation; `examples/conceal.rs` plays a recording with random stutters.
+- Evidence: `docs/latency-research.md` F. Compared rank 3/10/20 and three controller settings; hold and cross-fade lengths made no difference, so left alone.
+- Honest limit: synthetic speech, nobody has listened. Whether it helps depends on how often the headset really stutters; the log will tell after one evening.

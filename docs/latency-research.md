@@ -169,6 +169,19 @@ Elke underrun is een hoorbaar gaatje. 3,5 ms winnen voor 12× zoveel gaatjes is 
 
   **Fout gevonden (2026-12-23):** na een underrun voegde de regelaar bij het volgende meetvenster nog eens 1–2 ms stilte in, terwijl de underrun de buffer al had bijgevuld. Een tweede gaatje dus. Weggehaald. Model, 4 soorten gaten × 2 apparaatcombinaties × 3 × 0,5 uur: vertraging gelijk (gem. 30,9 → 31,0 ms), underruns 66 → 63, ingevoegde stilte 214 → 82 ms. Met `stat_headroom`: underruns 142 → 139, stilte 412 → 140 ms. Ook de +1 ms reserve weglaten die erbij hoort geeft 0,7 ms winst maar 80 underruns; dat is niet gedaan.
 
+  **Experiment `lean_reserve` (2026-12-23).** Als een gat toch wordt opgevuld met de voortzetting van de stem (`conceal_pitch`), hoeft de reserve niet elk gat te dekken. De reserve is dan wat de op-tien-na-ergste halve seconde van de laatste 5 minuten nodig had. Losse dips vullen de buffer niet meer, en wat te veel is wordt naadloos weggehaald. Model, gaten tot 15 ms, 2 × 19 minuten:
+
+  | Gat gemiddeld elke | Capture → render | Vertraging gem. nu → `lean_reserve` | Gaten per uur nu → dan |
+  |---|---|---|---|
+  | 2 s | 10 → 3 ms excl. | 42,9 → 36,1 ms | 5 → 90 |
+  | 2 s | 3 → 10 ms | 36,2 → 27,9 ms | 2 → 111 |
+  | 30 s | 10 → 3 ms excl. | 36,1 → 22,1 ms | 11 → 106 |
+  | 30 s | 3 → 10 ms | 27,4 → 19,7 ms | 8 → 58 |
+  | 120 s | 10 → 3 ms excl. | 32,0 → 20,1 ms | 13 → 38 |
+  | 120 s | 3 → 10 ms | 26,3 → 19,7 ms | 6 → 24 |
+
+  Zonder gaten: 7 × 3 uur drift, 0 gaten. Hoorbaarheid op nagebootste spraak (53 gaten): klankverschil rond een gat 13,6 dB, gewone spraak 10,7 dB, een gat met stilte 48,8 dB. Dus bijna, niet helemaal, weg. De app voorspelt ook van dit experiment wat het in een echt gesprek zou schelen (model: 42 gaten voorspeld, 44 echt).
+
   Lees: bij zeldzame gaten is het pure winst (5 ms voor 1 extra tikje per uur), bij gaten elke halve minuut niet.
 * **Bron aanpakken:** het gat zit in de radio van de *mic*. Een korter USB-pad (dongle aan een voorpoort of verlengkabel, zodat de dongle vrij zicht heeft op de headset, weg van USB 3-poorten vanwege 2,4 GHz-storing) helpt waarschijnlijk meer dan elke buffer-truc.
 

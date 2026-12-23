@@ -68,6 +68,13 @@ const HISTORY: usize = 4;
 /// can be much longer than the shortfall that caused it.
 const MAX_BUMP: usize = SAMPLE_RATE as usize / 200;
 
+/// Experiment `lean_reserve`: this many windows of the last 5 minutes may
+/// go beyond the reserve: about 2 filled holes a minute at most.
+const LEAN_RANK: usize = 10;
+/// ... and the controller steers on the third-lowest trough of the last
+/// four windows, so two dips in 2 s do not fill the buffer.
+const LEAN_STEER: usize = 2;
+
 /// Experiment `stat_headroom`: windows of headroom need kept (5 min).
 const NEED_WINDOWS: usize = 600;
 /// Experiment `stat_headroom`: the largest need is held this long (30 s),
@@ -110,6 +117,14 @@ impl NeedTracker {
         self.cur = self.cur.max(need);
     }
 
+    /// The need that `rank` windows of the last 5 minutes went beyond
+    /// (experiment `lean_reserve`).
+    fn beyond(&self, rank: usize) -> usize {
+        let mut sorted = self.needs;
+        sorted.sort_unstable_by(|a, b| b.cmp(a));
+        sorted[rank] as usize
+    }
+
     /// Closes the window; returns the headroom the statistics ask for.
     fn close_window(&mut self) -> usize {
         self.needs[self.idx] = self.cur.min(u16::MAX as usize) as u16;
@@ -132,24 +147,35 @@ impl NeedTracker {
     }
 }
 
-/// What experiment `stat_headroom` would have done with the dips that
-/// really happen while it is off: runs along during a normal conversation,
-/// without touching the sound. (Its cost, extra dropouts, depends on how
-/// often a wireless mic stutters, which no simulation can tell.)
+/// What one experiment would have done; see [`Forecast`].
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Would {
+    /// The headroom it would have now, in samples.
+    pub headroom: usize,
+    /// Windows of 0.5 s that would have run dry with it.
+    pub dry: u64,
+}
+
+/// What experiments `stat_headroom` and `lean_reserve` would have done with
+/// the dips that really happen while they are off: runs along during a
+/// normal conversation, without touching the sound. (Their cost, extra
+/// dropouts, depends on how often a wireless mic stutters, which no
+/// simulation can tell.)
 struct Forecast {
     need: NeedTracker,
-    /// The headroom it would have now, in samples.
-    headroom: f64,
+    stat_headroom: f64,
 }
 
 impl Forecast {
-    /// Closes a window with the given need; `true`: with the headroom it
-    /// had, this window would have run dry.
-    fn close_window(&mut self) -> bool {
-        let dry = self.need.cur as f64 > self.headroom + JITTER_RESERVE as f64;
+    fn close_window(&mut self, would: &mut [Would; 2]) {
+        let need = self.need.cur;
+        for w in would.iter_mut() {
+            w.dry += (need > w.headroom + JITTER_RESERVE) as u64;
+        }
         let want = (self.need.close_window() as f64).min(MAX_HEADROOM);
-        self.headroom = (self.headroom - STAT_DECAY).max(want);
-        dry
+        self.stat_headroom = (self.stat_headroom - STAT_DECAY).max(want);
+        would[0].headroom = self.stat_headroom as usize;
+        would[1].headroom = self.need.beyond(LEAN_RANK).min(MAX_HEADROOM as usize);
     }
 }
 
@@ -247,6 +273,8 @@ pub struct PlayoutStats {
     pub skipped_frames: u64,
     /// Silent frames inserted to refill a buffer far below target.
     pub stalled_frames: u64,
+    /// Frames played while there was nothing to play.
+    pub dry_frames: u64,
     /// Lowest fill in the last controller window, in samples.
     pub trough: usize,
     /// Current correction in ppm (+ = consuming faster).
@@ -255,11 +283,9 @@ pub struct PlayoutStats {
     pub target: usize,
     /// Underrun-driven part of the target, in samples.
     pub headroom: usize,
-    /// What experiment `stat_headroom` would have now instead of `headroom`
-    /// (equal while it is on), and the windows of 0.5 s that would have run
-    /// dry with it.
-    pub forecast_headroom: usize,
-    pub forecast_dry: u64,
+    /// What `[stat_headroom, lean_reserve]` would have done, while both
+    /// are off.
+    pub forecast: [Would; 2],
     /// Output samples rendered so far.
     pub rendered: u64,
     /// Extra input samples consumed by resampling (+) or stretched (-).
@@ -394,7 +420,7 @@ impl Playout {
             need: NeedTracker::new(),
             forecast: Forecast {
                 need: NeedTracker::new(),
-                headroom: 0.0,
+                stat_headroom: 0.0,
             },
             stats: PlayoutStats::default(),
         }
@@ -495,6 +521,10 @@ impl Playout {
         self.observe(out.len());
     }
 
+    fn fills_holes(&self) -> bool {
+        self.experiments.conceal_pitch || self.experiments.lean_reserve
+    }
+
     fn next_input(&mut self) -> f32 {
         if self.pos >= FRAME_SAMPLES {
             self.fetch_frame();
@@ -523,7 +553,7 @@ impl Playout {
             if self.stall_pending == 0 {
                 self.stall_wait = 0;
             }
-            if self.experiments.conceal_pitch {
+            if self.fills_holes() {
                 self.conceal.hole(&mut self.frame);
                 self.filled = true;
             } else {
@@ -531,6 +561,7 @@ impl Playout {
             }
             return Pop::Audio;
         }
+        let mut jumped = false;
         loop {
             let r = self.jb.pop(&mut self.frame);
             if r == Pop::Audio && self.skip_pending > 0 && self.jb.queued_frames() > 1 {
@@ -547,8 +578,12 @@ impl Playout {
                     if self.skip_pending == 0 {
                         self.skip_wait = 0;
                     }
+                    jumped = true;
                     continue;
                 }
+            }
+            if jumped && self.fills_holes() {
+                self.conceal.jump();
             }
             return r;
         }
@@ -563,7 +598,10 @@ impl Playout {
                     if self.windows >= SETTLE_WINDOWS {
                         // One glitch raises the reserve by at most MAX_BUMP.
                         let bump = self.empty_run.min(MAX_BUMP) as f64;
-                        if self.experiments.stat_headroom {
+                        if self.experiments.lean_reserve {
+                            let need = self.headroom + (JITTER_RESERVE as f64) + bump;
+                            self.need.record(need as usize);
+                        } else if self.experiments.stat_headroom {
                             // The trough was `bump` below empty: enough
                             // headroom to have stayed at the reserve.
                             let need = self.headroom + (JITTER_RESERVE as f64) + bump;
@@ -579,7 +617,7 @@ impl Playout {
                     self.empty_run = 0;
                     self.ran_dry = true;
                 }
-                if self.experiments.conceal_pitch && !std::mem::take(&mut self.filled) {
+                if self.fills_holes() && !std::mem::take(&mut self.filled) {
                     self.conceal.real(&mut self.frame);
                 }
                 self.last_peak = self
@@ -594,7 +632,7 @@ impl Playout {
             Pop::Lost => {
                 // `self.frame` still holds the previous frame: replay it fading out.
                 self.stats.concealed += 1;
-                if self.experiments.conceal_pitch {
+                if self.fills_holes() {
                     self.conceal.hole(&mut self.frame);
                     return;
                 }
@@ -609,7 +647,8 @@ impl Playout {
                     self.in_underrun = true;
                 }
                 self.empty_run += FRAME_SAMPLES;
-                if self.experiments.conceal_pitch {
+                self.stats.dry_frames += 1;
+                if self.fills_holes() {
                     self.conceal.hole(&mut self.frame);
                     return;
                 }
@@ -682,15 +721,20 @@ impl Playout {
         self.trough_idx = (self.trough_idx + 1) % HISTORY;
         let low = self.troughs.iter().copied().min().unwrap_or(trough);
 
-        if self.experiments.stat_headroom {
+        if self.experiments.lean_reserve {
+            if self.primed && self.windows >= SETTLE_WINDOWS {
+                let need = self.headroom + JITTER_RESERVE as f64 - trough as f64;
+                self.need.record(need.max(0.0) as usize);
+                self.need.close_window();
+                self.headroom = (self.need.beyond(LEAN_RANK) as f64).min(MAX_HEADROOM);
+            }
+        } else if self.experiments.stat_headroom {
             self.update_stat_headroom(trough);
-            self.stats.forecast_headroom = self.headroom as usize;
         } else {
             if self.primed && self.windows >= SETTLE_WINDOWS {
                 let need = self.headroom + JITTER_RESERVE as f64 - trough as f64;
                 self.forecast.need.record(need.max(0.0) as usize);
-                self.stats.forecast_dry += self.forecast.close_window() as u64;
-                self.stats.forecast_headroom = self.forecast.headroom as usize;
+                self.forecast.close_window(&mut self.stats.forecast);
             }
             self.headroom = (self.headroom - HEADROOM_DECAY).max(0.0);
         }
@@ -698,7 +742,11 @@ impl Playout {
         self.stats.target = target;
         self.stats.headroom = self.headroom as usize;
         let ran_dry = std::mem::take(&mut self.ran_dry);
-        if self.primed && trough < JITTER_RESERVE && self.stall_pending == 0 {
+        if self.primed
+            && trough < JITTER_RESERVE
+            && self.stall_pending == 0
+            && !self.experiments.lean_reserve
+        {
             // Dangerously close to empty (a dip the slow controller cannot
             // catch in time): insert silence in the next pause. Dips down to
             // the target minus one period are expected and left alone. Not
@@ -723,7 +771,17 @@ impl Playout {
             self.stats.ppm = self.integral;
             return;
         }
-        let steer = if self.experiments.robust_trough {
+        let steer = if self.experiments.lean_reserve {
+            // Dips below the reserve are meant to happen now and then; they
+            // must not fill the buffer.
+            let mut sorted = self.troughs;
+            sorted.sort_unstable();
+            if sorted[LEAN_STEER] == usize::MAX {
+                low
+            } else {
+                sorted[LEAN_STEER]
+            }
+        } else if self.experiments.robust_trough {
             self.robust_low(low)
         } else {
             low
@@ -1323,6 +1381,34 @@ mod tests {
                 &r,
                 -40.0,
             );
+        }
+    }
+
+    /// Without radio gaps a small reserve must not cause holes either.
+    #[test]
+    fn three_hours_with_lean_reserve() {
+        let lean = exp(|e| e.lean_reserve = true);
+        for (ppm, burst, jitter, render, exclusive) in [
+            (200.0, 480, 1.0, 480, false),
+            (-200.0, 240, 1.0, 128, false),
+            (20.0, 480, 0.5, 480, false),
+            (30.0, 240, 1.0, 240, true),
+            (40.0, 144, 1.0, 144, true),
+            (-40.0, 144, 1.0, 480, false),
+            (-40.0, 480, 1.0, 144, true),
+        ] {
+            let r = simulate_exp(
+                ppm,
+                burst,
+                jitter,
+                0.0,
+                render,
+                exclusive,
+                THREE_HOURS,
+                lean,
+            );
+            let name = format!("lean: {ppm} ppm, {burst} -> {render}, exclusive {exclusive}");
+            check(&name, &r, ppm);
         }
     }
 

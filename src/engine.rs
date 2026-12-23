@@ -136,9 +136,8 @@ pub struct Snapshot {
     pub gate_floor_db: f32,
     pub gate_level_db: f32,
     pub headroom_ms: f32,
-    /// See `PlayoutStats::forecast_headroom` and `forecast_dry`.
-    pub forecast_ms: f32,
-    pub forecast_dry: u64,
+    /// See `PlayoutStats::forecast`.
+    pub forecast: [crate::playout::Would; 2],
     pub stalled: u64,
 }
 
@@ -208,8 +207,7 @@ type PacketProducer = rtrb::Producer<RxPacket>;
 #[derive(Default)]
 struct Stats {
     headroom: AtomicU32,
-    forecast: AtomicU32,
-    forecast_dry: AtomicU64,
+    forecast: [(AtomicU32, AtomicU64); 2],
     stalled: AtomicU64,
     sessions: AtomicU64,
     sent: AtomicU64,
@@ -762,8 +760,10 @@ impl Engine {
             gate_floor_db: f32::from_bits(self.shared.gate_floor_db.load(Ordering::Relaxed)),
             gate_level_db: f32::from_bits(self.shared.gate_level_db.load(Ordering::Relaxed)),
             headroom_ms: r(&s.headroom),
-            forecast_ms: r(&s.forecast),
-            forecast_dry: s.forecast_dry.load(Ordering::Relaxed),
+            forecast: [0, 1].map(|i| crate::playout::Would {
+                headroom: s.forecast[i].0.load(Ordering::Relaxed) as usize,
+                dry: l(&s.forecast[i].1),
+            }),
             stalled: l(&s.stalled),
         }
     }
@@ -1103,9 +1103,10 @@ fn start_audio(
         st.skipped.store(ps.skipped_frames, Ordering::Relaxed);
         st.stalled.store(ps.stalled_frames, Ordering::Relaxed);
         st.headroom.store(ps.headroom as u32, Ordering::Relaxed);
-        st.forecast
-            .store(ps.forecast_headroom as u32, Ordering::Relaxed);
-        st.forecast_dry.store(ps.forecast_dry, Ordering::Relaxed);
+        for (to, w) in st.forecast.iter().zip(&ps.forecast) {
+            to.0.store(w.headroom as u32, Ordering::Relaxed);
+            to.1.store(w.dry, Ordering::Relaxed);
+        }
         st.late.store(playout.jb.stats.late, Ordering::Relaxed);
         want
     });

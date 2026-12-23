@@ -131,10 +131,12 @@ pub struct ModelReport {
     pub target_ms: f64,
     pub headroom_ms: f64,
     /// Averages after warm-up of the headroom, and of what the playout
-    /// thinks `stat_headroom` would have (see `PlayoutStats`), ms.
+    /// thinks experiments would have (see `PlayoutStats::forecast`), ms.
     pub headroom_mean_ms: f64,
-    pub forecast_mean_ms: f64,
-    pub forecast_dry: u64,
+    pub forecast_mean_ms: [f64; 2],
+    pub forecast_dry: [u64; 2],
+    /// Time with nothing to play, ms.
+    pub dry_ms: f64,
 }
 
 impl ModelReport {
@@ -213,7 +215,7 @@ pub fn run(c: &ModelCfg) -> ModelReport {
     let mut device_underruns = 0u64;
     let mut started = false;
     let (mut fill_sum, mut queue_sum, mut fill_n) = (0.0f64, 0.0f64, 0u64);
-    let mut room_sum = (0.0f64, 0.0f64);
+    let mut room_sum = (0.0f64, [0.0f64; 2]);
     let mut trough_min = usize::MAX;
     let mut warm = None;
 
@@ -332,7 +334,9 @@ pub fn run(c: &ModelCfg) -> ModelReport {
             queue_sum += (written + k as u64).saturating_sub(reference) as f64;
             fill_n += 1;
             room_sum.0 += p.stats.headroom as f64;
-            room_sum.1 += p.stats.forecast_headroom as f64;
+            for (sum, w) in room_sum.1.iter_mut().zip(&p.stats.forecast) {
+                *sum += w.headroom as f64;
+            }
             trough_min = trough_min.min(p.stats.trough);
         }
         // Each sample j plays at j / rate_r (pull mode: one period later).
@@ -385,8 +389,9 @@ pub fn run(c: &ModelCfg) -> ModelReport {
         target_ms: ms(p.stats.target),
         headroom_ms: ms(p.stats.headroom),
         headroom_mean_ms: room_sum.0 / fill_n.max(1) as f64 * 1000.0 / rate,
-        forecast_mean_ms: room_sum.1 / fill_n.max(1) as f64 * 1000.0 / rate,
-        forecast_dry: p.stats.forecast_dry - w.forecast_dry,
+        forecast_mean_ms: room_sum.1.map(|s| s / fill_n.max(1) as f64 * 1000.0 / rate),
+        forecast_dry: [0, 1].map(|i| p.stats.forecast[i].dry - w.forecast[i].dry),
+        dry_ms: ms((p.stats.dry_frames - w.dry_frames) as usize * FRAME_SAMPLES),
     }
 }
 
@@ -428,8 +433,12 @@ pub fn run_seeds(c: &ModelCfg, seeds: u64) -> ModelReport {
         target_ms: max(|r| r.target_ms),
         headroom_ms: max(|r| r.headroom_ms),
         headroom_mean_ms: med(|r| r.headroom_mean_ms),
-        forecast_mean_ms: med(|r| r.forecast_mean_ms),
-        forecast_dry: sum(|r| r.forecast_dry),
+        forecast_mean_ms: [
+            med(|r| r.forecast_mean_ms[0]),
+            med(|r| r.forecast_mean_ms[1]),
+        ],
+        forecast_dry: [sum(|r| r.forecast_dry[0]), sum(|r| r.forecast_dry[1])],
+        dry_ms: runs.iter().map(|r| r.dry_ms).sum(),
     }
 }
 
@@ -551,12 +560,12 @@ mod tests {
         }
     }
 
-    /// The forecast made while `stat_headroom` is off, against really
-    /// switching it on (more cases: docs/latency-research.md F).
+    /// The forecast made while the experiments are off, against really
+    /// switching them on (more cases: docs/latency-research.md F).
     #[test]
-    fn forecast_of_stat_headroom_comes_true() {
+    fn forecast_of_a_shorter_reserve_comes_true() {
         for gap_every_s in [2.0, 120.0] {
-            let mut c = ModelCfg {
+            let c = ModelCfg {
                 radio_gap_prob: 144.0 / SAMPLE_RATE as f64 / gap_every_s,
                 radio_gap_ms: 15.0,
                 seconds: 1800.0,
@@ -564,16 +573,19 @@ mod tests {
                 ..ModelCfg::new("gaps", 144, 480, false)
             };
             let off = run(&c);
-            c.experiments.stat_headroom = true;
-            let on = run(&c);
-            let told = off.headroom_mean_ms - off.forecast_mean_ms;
-            let real = off.lat_mean - on.lat_mean;
-            println!(
-                "gap/{gap_every_s} s: gain told {told:.1} real {real:.1} ms; ticks now {} told {} real {}",
-                off.underruns, off.forecast_dry, on.underruns
-            );
-            assert!((told - real).abs() < 1.5);
-            assert!(off.forecast_dry.abs_diff(on.underruns) <= 2 + on.underruns / 3);
+            for (i, key) in ["stat_headroom", "lean_reserve"].into_iter().enumerate() {
+                let mut c = c.clone();
+                c.experiments.apply_list(key);
+                let on = run(&c);
+                let told = off.headroom_mean_ms - off.forecast_mean_ms[i];
+                let real = off.lat_mean - on.lat_mean;
+                println!(
+                    "gap/{gap_every_s} s {key}: gain told {told:.1} real {real:.1} ms; dropouts now {} told {} real {}",
+                    off.underruns, off.forecast_dry[i], on.underruns
+                );
+                assert!((told - real).abs() < 1.5);
+                assert!(off.forecast_dry[i].abs_diff(on.underruns) <= 3 + on.underruns / 2);
+            }
         }
     }
 

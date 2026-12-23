@@ -52,7 +52,7 @@ Het artifact bevat twee bestanden uit dezelfde code:
 
 **Ruis dempen (experiment):** tabblad **Geavanceerd**, Experimenten, groep "Minder ruis", op de pc met de ruizige microfoon. Voegt geen merkbare vertraging toe (0,02 ms), maar is alleen met nagebootste spraak gemeten.
 
-**Tikjes wegwerken (experiment):** groep "Bij haperingen". Vult een gat van een paar ms met de voortzetting van de stem in plaats van stilte, zonder vertraging. Samen met "Sneller terug naar kort na een hapering" kan de buffer korter blijven; na elk gesprek van een halve minuut of langer staat in de log en onder Statistieken wat dat bij jullie zou schelen.
+**Tikjes wegwerken (experiment):** groep "Bij haperingen". Vult een gat van een paar ms met de voortzetting van de stem in plaats van stilte, zonder vertraging. De variant **Tikjes wegwerken + kleine reserve** houdt daarbij ook de buffer korter: in het model 6 tot 14 ms sneller als de draadloze microfoon van de ander hapert. Of dat bij jullie zo is, staat na elk gesprek (langer dan een halve minuut) in de log en onder Statistieken.
 
 **Automatisch vergelijken:** knop op het tabblad **Geavanceerd**. Probeert de experimenten die op die pc vertraging kunnen schelen na elkaar en laat de andere pc telkens de echte rondetijd meten (2 à 3 minuten). Druk hem in op de pc met de traagste headset en houd intussen de microfoon van die headset tegen de eigen oorschelp. De knop zet zelf niets blijvend aan.
 

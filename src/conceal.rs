@@ -90,6 +90,13 @@ impl Concealer {
         self.remember(frame);
     }
 
+    /// Sound was dropped before the next real frame: that one is blended in
+    /// from what would have come.
+    pub fn jump(&mut self) {
+        self.start();
+        self.joining = JOIN;
+    }
+
     /// Nothing to play: writes one frame of made-up sound.
     pub fn hole(&mut self, frame: &mut Frame) {
         if self.made == 0 || self.joining > 0 {
@@ -213,6 +220,31 @@ mod tests {
                     "{hz} Hz, {hole} ms: {around} / {usual}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn dropping_a_piece_makes_no_tick() {
+        for hz in [90.0, 137.0, 210.0] {
+            let mut c = Concealer::default();
+            let (mut out, mut at) = (Vec::new(), 0);
+            for n in 0..200 {
+                if n == 100 {
+                    at += 5 * FRAME_SAMPLES + 17;
+                    c.jump();
+                }
+                let mut f: Frame = [0; FRAME_SAMPLES];
+                for s in f.iter_mut() {
+                    *s = voice(hz, at) as i16;
+                    at += 1;
+                }
+                c.real(&mut f);
+                out.extend_from_slice(&f);
+            }
+            let from = 100 * FRAME_SAMPLES;
+            let usual = largest_step(&out[from - 960..from]);
+            let around = largest_step(&out[from - 48..from + 480]);
+            assert!(around < usual * 5 / 4, "{hz} Hz: {around} / {usual}");
         }
     }
 
