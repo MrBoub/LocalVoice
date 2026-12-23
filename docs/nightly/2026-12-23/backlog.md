@@ -49,3 +49,4 @@ Status: `ready` · `doing` · `done` · `parked` · `dropped`
 | B41 | done | 6 | simplify | public functions nobody uses | search, Windows clippy | four removed |
 | B42 | done | 12 | ux | forecast of the conversation → one button to try that experiment | unit test, lab | lab: told 7.5 ms, measured 35 → about 26 ms on average (stuttering VM) |
 | B43 | done | 20 | field | keyboard and mouse open the gate for 200 ms each ("vlagen van achtergrondgeluid") → experiment `short_clicks` | real recordings (PyPI `keyboardsounds`, used as data only), synthetic test in the repo | gate open while typing 86 → 25 % at normal level; voice intact |
+| B44 | done | 12 | tests | everything switched on at once, through the realtime chain | harness and roundtrip with `LOCALVOICE_EXPERIMENTS` | 20.6 → 17.3 and 15.0 → 10.9 ms on the users' setup, no ticks; the harness cannot measure with `short_clicks` (its onset detector needs a sharp start) |

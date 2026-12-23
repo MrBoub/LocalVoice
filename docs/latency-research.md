@@ -286,3 +286,14 @@ Alle tikjes en gaten vallen in runs waarin de VM threads 7+ ms te laat wekte. He
 - **Sneller hersteld na een hapering (2026-12-23, standaardgedrag).** Staat een pc of het netwerk even stil (level laden, uit slaapstand), dan komt alles daarna in één keer aan en is de buffer te vol. Dat werd pas na 2 s opgemerkt en in doorlopende spraak na nog eens 2 s weggegooid. Meer dan 20 ms te veel gedurende een heel meetvenster geldt nu direct als achterstand: na 0,5 s (in een pauze) tot 1,0 s weg, was 2,0 tot 4,0 s.
 
 - **Onderbrekingen beginnen zonder tik (2026-12-23, standaardgedrag).** Bij een verloren pakket, een lege buffer of ingevoegde stilte werd het vorige stukje herhaald vanaf het begin, terwijl het uitdoofde. Dat gaf aan het begin een sprong van ruim de helft van de volle uitslag. Nu speelt het achterstevoren, dus precies aansluitend. Grootste stap in een toon van 9000: 10574 → 314 (de toon zelf: 247). Bij weggegooide frames komt er een overgang van 1 ms: 2350 → 474. Het gat zelf blijft hoorbaar; daarvoor is `conceal_pitch`.
+
+- **Alles aan, door de hele keten (2026-12-23, `tests/harness.rs`).** Echte engines, threads en UDP, gesimuleerde geluidskaarten, mediaan van 9 à 10 tonen, 0 tikjes en 0 gaten:
+
+  | Scenario | Alles uit | Alle experimenten aan (zonder `short_clicks`) |
+  |---|---|---|
+  | jullie pc's: PC1 → PC2 (3 → 10 ms gedeeld) | 20,6 ms | 17,3 ms |
+  | jullie pc's: PC2 → PC1 (3 → 3 ms excl.) | 15,0 ms | 10,9 ms |
+  | 10 ms ↔ 10 ms gedeeld | 34,1 ms | 24,4 / 24,0 ms |
+  | 2,67 ms ↔ 2,67 ms | 13,3 ms | 11,2 / 10,3 ms |
+
+  Hier zit de winst in `lean_reserve`; de `nova_*`-experimenten doen iets met echte Windows-apparaten en tellen in deze test niet mee. Met `short_clicks` aan vindt deze test zijn tonen niet: hij zoekt een begin dat binnen 1 ms van stil naar luid gaat, en die fade-in duurt dan met opzet 10 ms. De rondetijdmeting in de app gaat om de gate heen en werkt wel (`tests/roundtrip.rs`, alles aan: 5 van 5).

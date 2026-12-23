@@ -88,3 +88,7 @@
 - **Measured** with recordings of 13 real keyboards and mice, room noise at -58 dBFS, two synthetic Dutch voices. Nine settings tried; chosen for the least loss on very soft speech.
 - **Tuning:** a longer fade-in makes clicks softer still (-8 dB instead of -5) but starts to shave word beginnings. Kept at 10 ms.
 - Not tested with a real headset mic in front of a real keyboard.
+
+### 07:10 B44 — All experiments on at once → done
+- First run failed completely: 0 tones found. I suspected `noise_expander` (a steady tone is noise to it); wrong. It was `short_clicks`: 10 ms fade-in against an onset detector that wants 1 ms. All other 13 on: all nine scenarios pass.
+- Test left as it is; the limit is written down in `docs/latency-research.md`.
