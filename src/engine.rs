@@ -1163,6 +1163,10 @@ struct NetThread {
     ring: Option<PacketProducer>,
     pairing: Option<PairingState>,
     pending_session: Option<(SessionHandshake, SocketAddr)>,
+    /// Session the peer asked for while another one is live. Takes over at
+    /// the first packet that decrypts with it: an old, recorded handshake
+    /// message must not end a working session.
+    candidate: Option<(Transport, SocketAddr)>,
     transport: Option<Arc<Transport>>,
     replay: ReplayWindow,
     session_id: u64,
@@ -1203,6 +1207,7 @@ impl NetThread {
             ring: None,
             pairing: None,
             pending_session: None,
+            candidate: None,
             transport: None,
             replay: ReplayWindow::new(),
             session_id: 0,
@@ -1345,6 +1350,7 @@ impl NetThread {
     fn deactivate(&mut self) {
         self.transport = None;
         self.pending_session = None;
+        self.candidate = None;
         self.peer_addr = None;
         self.shared.set_active(None);
         self.shared.remote_level.store(0.0);
@@ -1355,6 +1361,7 @@ impl NetThread {
     fn activate(&mut self, transport: Transport, addr: SocketAddr) {
         let t = Arc::new(transport);
         self.transport = Some(t.clone());
+        self.candidate = None;
         // New session: whatever the old one asked for is over.
         self.shared.remote_measure_until.store(0, Ordering::Relaxed);
         self.replay = ReplayWindow::new();
@@ -1397,6 +1404,9 @@ impl NetThread {
                 let mut plain = [0u8; MAX_CONTROL_LEN];
                 let Ok(len) = t.open_checked(&mut self.replay, header.counter, payload, &mut plain)
                 else {
+                    if self.promote_candidate(header.counter, payload) {
+                        return self.on_datagram(pkt, from);
+                    }
                     self.shared.stats.rejected.fetch_add(1, Ordering::Relaxed);
                     return;
                 };
@@ -1410,6 +1420,25 @@ impl NetThread {
                 }
             }
         }
+    }
+
+    /// Switches to the waiting session if this packet belongs to it.
+    fn promote_candidate(&mut self, counter: u64, payload: &[u8]) -> bool {
+        let mut plain = [0u8; MAX_CONTROL_LEN];
+        let proven = self.candidate.as_ref().is_some_and(|(t, _)| {
+            t.open_checked(&mut ReplayWindow::new(), counter, payload, &mut plain)
+                .is_ok()
+        });
+        if !proven {
+            return false;
+        }
+        let (Some((t, addr)), Some(key)) = (self.candidate.take(), self.paired) else {
+            return false;
+        };
+        self.activate(t, addr);
+        let now = self.now();
+        self.link.on_session_established(now, fp_of(&key), addr);
+        true
     }
 
     /// Keepalive, or a marked control message for the app (remote settings).
@@ -1561,6 +1590,10 @@ impl NetThread {
                 };
                 self.send(&pkt, from);
                 if let Ok(t) = hs.into_transport() {
+                    if self.transport.is_some() {
+                        self.candidate = Some((t, from));
+                        return;
+                    }
                     self.pending_session = None;
                     self.activate(t, from);
                     self.link.on_session_established(now, fp_of(&key), from);
