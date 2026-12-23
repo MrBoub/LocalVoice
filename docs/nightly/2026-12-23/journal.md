@@ -71,3 +71,9 @@
 - **Downside, measured:** stalls of up to 30 ms every 10 s: 37 -> 69 dropouts per hour, because the overfull buffer used to hide some.
 - `robust_trough` was a weaker form of this and is gone; old configs with that key still load.
 - Soak: 48 minutes, memory, threads and handles flat.
+
+### 05:56 B38, B39 — Faster recovery after a freeze, holes without a tick → done
+- Lab with the repaired exe: 0-5 thrown-away frames in quiet minutes instead of 40-50. The VM itself froze once: 170-260 ms piled up on both PCs and took about 10 s to go.
+- Both are default behaviour, each with a test that fails on the old code.
+- Synthetic speech, a radio gap every 2 s, default settings: audible jumps 829 -> 3 per hour (B37 and B39 together).
+- My first version of the hole test had a jump in its own test signal; fixed in the test signal, threshold unchanged.

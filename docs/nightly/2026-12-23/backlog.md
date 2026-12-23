@@ -43,3 +43,5 @@ Status: `ready` · `doing` · `done` · `parked` · `dropped`
 | B35 | done | 20 | latency | `lean_reserve`: also drop the fixed 3 ms for crossing bursts, let the statistics find it | model, 3 h drift, forecast | another 2-3 ms, 0-26 holes of 1 ms per hour |
 | B36 | done | 6 | robustness | soak: memory, handles, threads of the real exe | lab, sampled every minute | 48 min: memory +0.2 MB, threads 10, handles 59, all flat; led to B37 |
 | B37 | done | 25 | robustness | **bug, default behaviour:** drift controller ran to -1000 ppm on regular dips and threw away its own audio | soak log; model; regression test fails on the old code | 2 ms less delay with dips, nothing thrown away; more ticks when stalls exceed 20 ms |
+| B38 | done | 15 | latency | after a freeze the delay stays high for 2-4 s (lab: VM pause, 260 ms in the buffer) | `a_backlog_is_gone_in_a_second` | 0.5-1.0 s |
+| B39 | done | 20 | field | every hole and forced skip starts with a step in the waveform: the tick itself | `holes_start_without_a_step`, `a_forced_skip_does_not_click` | step 10574 -> 314, skips 2350 -> 474; default behaviour |

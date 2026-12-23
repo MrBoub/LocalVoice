@@ -347,6 +347,8 @@ Audio is in CI niet echt te testen. Daarom werken we in twee lagen:
 | D58 | Experiment `lean_reserve` ("Tikjes wegwerken + kleine reserve") | Reserve = op-tien-na-grootste tekort van de laatste 5 min, geen vaste marge voor gekruiste blokken, gaten opvullen, regelaar negeert losse dips. Standaard uit. Voorspelling zoals D55 | Model voor deze pc's: 2-3 ms minder vertraging zonder haperingen, 5-12 ms minder bij een haperende draadloze microfoon, tegen 0-111 opgevulde gaten per uur | Drift Accepted | 2026-12-23 |
 | D59 | Logtijden | Op Windows lokale tijd i.p.v. UTC | "Dat tikje om kwart over negen" was niet terug te vinden | Drift Accepted | 2026-12-23 |
 | D60 | Klokregelaar (standaardgedrag) | Stuurt op de op-twee-na-laagste vulling van 2 s i.p.v. de laagste, voor zover de headroom de dip dekt. Experiment `robust_trough` vervalt | De regelaar liep bij regelmatige dips weg naar -1000 ppm en gooide zijn eigen extra geluid weg. Model: 1,7-2,5 ms sneller, 99%-grens 2-8 ms lager. Keerzijde: bij haperingen boven 20 ms meer tikjes (37 → 69 per uur) | Drift Accepted | 2026-12-23 |
+| D61 | Achterstand in de buffer (standaardgedrag) | Meer dan 20 ms te veel gedurende 0,5 s: direct weg, uiterlijk na nog 0,5 s ook midden in een woord | Na een hapering bleef de vertraging 2-4 s te hoog | Drift Accepted | 2026-12-23 |
+| D62 | Begin van een onderbreking (standaardgedrag) | Laatste frame achterstevoren uitdoven; overgang van 1 ms bij weggegooide frames | De sprong aan het begin was zelf een tik: 10574 → 314 in de test | Drift Accepted | 2026-12-23 |
 
 ---
 

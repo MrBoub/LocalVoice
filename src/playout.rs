@@ -53,10 +53,16 @@ const KI: f64 = 0.1; // ppm per sample of error, per window
 const SETTLE_WINDOWS: u32 = 4;
 /// Excess above target (at the trough) that triggers frame dropping (5 ms).
 const SKIP_THRESHOLD: usize = SAMPLE_RATE as usize / 200;
+/// This much too much (20 ms) during a whole window is no burst pattern but
+/// a backlog: this PC or the network stood still for a moment. Dropped at
+/// once instead of after 2 s.
+const BACKLOG: usize = SAMPLE_RATE as usize / 50;
 /// Frame peak below which a skip is inaudible enough to do right away.
 const QUIET_PEAK: i16 = 1000;
 /// Force a pending skip after this many windows even if it never gets quiet.
 const SKIP_MAX_WAIT: u32 = 4;
+/// The same for a [`BACKLOG`]: there was a glitch just now anyway.
+const BACKLOG_MAX_WAIT: u32 = 1;
 /// Force a pending stall sooner: running dry would be worse than a gap.
 const STALL_MAX_WAIT: u32 = 2;
 /// Windows of trough history (4 x 0.5 s). Equal-period devices dip only
@@ -351,6 +357,10 @@ pub struct Playout {
     integral: f64,
     skip_pending: usize,
     skip_wait: u32,
+    /// What must be skipped is a [`BACKLOG`].
+    backlog: bool,
+    /// This frame is inserted silence, not audio.
+    stalled: bool,
     /// Silent frames still to insert (buffer far below target).
     stall_pending: usize,
     stall_wait: u32,
@@ -424,6 +434,8 @@ impl Playout {
             integral: 0.0,
             skip_pending: 0,
             skip_wait: 0,
+            backlog: false,
+            stalled: false,
             stall_pending: 0,
             stall_wait: 0,
             troughs: [usize::MAX; HISTORY],
@@ -579,11 +591,13 @@ impl Playout {
                 self.conceal.hole(&mut self.frame);
                 self.filled = true;
             } else {
-                self.frame.fill(0);
+                self.fade_away();
+                self.stalled = true;
             }
             return Pop::Audio;
         }
-        let mut jumped = false;
+        // The first dropped frame: how the sound would have gone on.
+        let mut dropped: Option<[i16; FRAME_SAMPLES]> = None;
         loop {
             let r = self.jb.pop(&mut self.frame);
             if r == Pop::Audio && self.skip_pending > 0 && self.jb.queued_frames() > 1 {
@@ -593,22 +607,45 @@ impl Playout {
                     .map(|s| s.saturating_abs())
                     .max()
                     .unwrap_or(0);
-                let forced = self.skip_wait >= SKIP_MAX_WAIT;
+                let max_wait = if self.backlog {
+                    BACKLOG_MAX_WAIT
+                } else {
+                    SKIP_MAX_WAIT
+                };
+                let forced = self.skip_wait >= max_wait;
                 if forced || (self.last_peak < QUIET_PEAK && peak < QUIET_PEAK) {
                     self.skip_pending -= 1;
                     self.stats.skipped_frames += 1;
                     if self.skip_pending == 0 {
                         self.skip_wait = 0;
+                        self.backlog = false;
                     }
-                    jumped = true;
+                    dropped.get_or_insert(self.frame);
                     continue;
                 }
             }
-            if jumped && self.fills_holes() {
-                self.conceal.jump();
+            if let Some(old) = dropped {
+                if self.fills_holes() {
+                    self.conceal.jump();
+                } else if r == Pop::Audio {
+                    // Cross-fade over this frame, so the splice does not click.
+                    for (i, (new, old)) in self.frame.iter_mut().zip(old).enumerate() {
+                        let w = (i as i32 * 2 + 1, FRAME_SAMPLES as i32 * 2);
+                        *new = ((*new as i32 * w.0 + old as i32 * (w.1 - w.0)) / w.1) as i16;
+                    }
+                }
             }
             return r;
         }
+    }
+
+    /// Nothing to play: `self.frame` still holds the previous frame. Play it
+    /// backwards while fading out, which continues where the sound was
+    /// (from its start there would be a step, heard as a tick).
+    fn fade_away(&mut self) {
+        self.frame.reverse();
+        self.gain_target = 0.0;
+        self.gain_step = FADE_OUT_STEP;
     }
 
     fn fetch_frame(&mut self) {
@@ -648,18 +685,18 @@ impl Playout {
                     .map(|s| s.saturating_abs())
                     .max()
                     .unwrap_or(0);
-                self.gain_target = 1.0;
-                self.gain_step = FADE_IN_STEP;
+                if !std::mem::take(&mut self.stalled) {
+                    self.gain_target = 1.0;
+                    self.gain_step = FADE_IN_STEP;
+                }
             }
             Pop::Lost => {
-                // `self.frame` still holds the previous frame: replay it fading out.
                 self.stats.concealed += 1;
                 if self.fills_holes() {
                     self.conceal.hole(&mut self.frame);
                     return;
                 }
-                self.gain_target = 0.0;
-                self.gain_step = FADE_OUT_STEP;
+                self.fade_away();
             }
             Pop::Empty => {
                 // Keep going with a fade to silence; nothing is consumed, so the
@@ -674,8 +711,7 @@ impl Playout {
                     self.conceal.hole(&mut self.frame);
                     return;
                 }
-                self.gain_target = 0.0;
-                self.gain_step = FADE_OUT_STEP;
+                self.fade_away();
             }
         }
     }
@@ -790,6 +826,12 @@ impl Playout {
             if self.windows >= SETTLE_WINDOWS && !self.experiments.stat_headroom {
                 self.headroom = (self.headroom + (SAMPLE_RATE / 1000) as f64).min(MAX_HEADROOM);
             }
+        }
+        if self.primed && trough > target + BACKLOG && trough != usize::MAX {
+            self.backlog = true;
+            self.skip_pending = (trough - target) / FRAME_SAMPLES;
+            self.stats.ppm = self.integral;
+            return;
         }
         if low > target + SKIP_THRESHOLD && low != usize::MAX {
             // Far too much buffered, consistently for 2 s: drop whole frames
@@ -1282,6 +1324,119 @@ mod tests {
         // Just started: not enough windows yet.
         p.troughs = [500, 200, usize::MAX, usize::MAX];
         assert_eq!(p.steer_low(200), 200);
+    }
+
+    /// Dropping frames in the middle of a word must not click.
+    #[test]
+    fn a_forced_skip_does_not_click() {
+        let mut p = Playout::new();
+        let (mut seq, mut n, mut out) = (0u64, 0u32, [0i16; 144]);
+        let (mut last, mut steepest, mut normal) = (0i32, 0i32, 0i32);
+        for round in 0..4000 {
+            // 60 ms too much from round 2000 on (the tone runs on).
+            for _ in 0..if round == 2000 { 63 } else { 3 } {
+                let f: [i16; FRAME_SAMPLES] = std::array::from_fn(|_| {
+                    n += 1;
+                    ((n as f32 * 0.0271).sin() * 9000.0) as i16
+                });
+                p.push(seq, 144, &f);
+                seq += 1;
+            }
+            p.render(&mut out);
+            for s in out {
+                steepest = steepest.max((s as i32 - last).abs());
+                last = s as i32;
+            }
+            if round == 1999 {
+                normal = std::mem::take(&mut steepest);
+            }
+        }
+        println!("steepest step {steepest}, normal {normal}");
+        assert!(p.stats.skipped_frames >= 50);
+        assert!(steepest < normal * 3, "{steepest} against {normal}");
+    }
+
+    /// A hole (lost packet, nothing left to play, inserted silence) fades
+    /// out from where the sound was, without a step at its start.
+    #[test]
+    fn holes_start_without_a_step() {
+        for what in ["lost", "empty", "stall"] {
+            let mut p = Playout::new();
+            let (mut seq, mut n, mut out) = (0u64, 0u32, [0i16; 144]);
+            let (mut last, mut steepest, mut normal) = (0i32, 0i32, 0i32);
+            for round in 0..4000 {
+                let hit = round >= 2000 && round % 100 == 0;
+                // "empty": nothing arrives now, the sound goes on later.
+                for i in 0..if hit && what == "empty" { 0 } else { 3 } {
+                    let f: [i16; FRAME_SAMPLES] = std::array::from_fn(|_| {
+                        n += 1;
+                        ((n as f32 * 0.0271).sin() * 9000.0) as i16
+                    });
+                    if !(hit && what == "lost" && i == 1) {
+                        p.push(seq, 144, &f);
+                    }
+                    seq += 1;
+                }
+                if hit && what == "stall" {
+                    (p.stall_pending, p.stall_wait) = (1, STALL_MAX_WAIT);
+                }
+                for part in out.chunks_mut(48) {
+                    p.render(part);
+                    for s in part {
+                        steepest = steepest.max((*s as i32 - last).abs());
+                        last = *s as i32;
+                    }
+                }
+                if round == 1999 {
+                    normal = std::mem::take(&mut steepest);
+                }
+            }
+            println!(
+                "{what}: steepest step {steepest}, normal {normal} ({} lost, {} empty, {} stalled)",
+                p.stats.concealed, p.stats.underruns, p.stats.stalled_frames
+            );
+            assert!(p.stats.concealed + p.stats.underruns + p.stats.stalled_frames > 3);
+            assert!(steepest < normal * 3, "{steepest} against {normal}");
+        }
+    }
+
+    /// A PC that stood still (loading a level, waking up) or packets that
+    /// piled up: the delay must be back to normal in about a second, also
+    /// when nobody pauses for breath. It used to take 4 s or more.
+    #[test]
+    fn a_backlog_is_gone_in_a_second() {
+        for (backlog_ms, loud) in [(30, true), (60, false), (60, true), (200, true)] {
+            let mut p = Playout::new();
+            let (mut seq, mut out) = (0u64, [0i16; 144]);
+            let mut n = 0u32;
+            let mut push = |p: &mut Playout, frames: usize| {
+                for _ in 0..frames {
+                    let f: [i16; FRAME_SAMPLES] = std::array::from_fn(|_| {
+                        n += 1;
+                        let x = (n as f32 * 0.03).sin();
+                        (x * if loud { 9000.0 } else { 300.0 }) as i16
+                    });
+                    p.push(seq, 144, &f);
+                    seq += 1;
+                }
+            };
+            for _ in 0..2000 {
+                push(&mut p, 3);
+                p.render(&mut out);
+            }
+            let normal = p.fill();
+            push(&mut p, backlog_ms);
+            let mut ms = 0;
+            while p.fill() > normal + SKIP_THRESHOLD {
+                push(&mut p, 3);
+                p.render(&mut out);
+                ms += 3;
+                assert!(ms < 20_000);
+            }
+            println!("backlog {backlog_ms} ms, loud {loud}: normal again after {ms} ms");
+            assert!(ms <= 1500, "{ms} ms");
+            assert_eq!(p.stats.underruns, 0);
+        }
     }
 
     #[test]

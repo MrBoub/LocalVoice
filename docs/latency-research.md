@@ -280,3 +280,9 @@ Alle tikjes en gaten vallen in runs waarin de VM threads 7+ ms te laat wekte. He
   | threads tot 30 ms te laat, elke 10 s | 34,8 → 32,3 ms | 40,5 → 38,5 ms | 744 → 127 ms | **37 → 69** |
 
   De laatste regel is de keerzijde: haperingen langer dan de maximale headroom (20 ms) werden soms toevallig opgevangen door de te volle buffer. Het experiment `robust_trough` (een zwakkere vorm hiervan) is vervallen.
+
+  Op nagebootste spraak met een radiogat elke 2 s maakte dit het grootste hoorbare verschil: 829 hoorbare sprongen per uur → 3 (elke weggegooide frame is een sprong in het geluid).
+
+- **Sneller hersteld na een hapering (2026-12-23, standaardgedrag).** Staat een pc of het netwerk even stil (level laden, uit slaapstand), dan komt alles daarna in één keer aan en is de buffer te vol. Dat werd pas na 2 s opgemerkt en in doorlopende spraak na nog eens 2 s weggegooid. Meer dan 20 ms te veel gedurende een heel meetvenster geldt nu direct als achterstand: na 0,5 s (in een pauze) tot 1,0 s weg, was 2,0 tot 4,0 s.
+
+- **Onderbrekingen beginnen zonder tik (2026-12-23, standaardgedrag).** Bij een verloren pakket, een lege buffer of ingevoegde stilte werd het vorige stukje herhaald vanaf het begin, terwijl het uitdoofde. Dat gaf aan het begin een sprong van ruim de helft van de volle uitslag. Nu speelt het achterstevoren, dus precies aansluitend. Grootste stap in een toon van 9000: 10574 → 314 (de toon zelf: 247). Bij weggegooide frames komt er een overgang van 1 ms: 2350 → 474. Het gat zelf blijft hoorbaar; daarvoor is `conceal_pitch`.
