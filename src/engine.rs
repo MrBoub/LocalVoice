@@ -1032,12 +1032,7 @@ fn start_audio(
         }
         counter += want as u64;
         let vol = f32::from_bits(sh.volume.load(Ordering::Relaxed));
-        if (vol - 1.0).abs() > 1e-3 {
-            for s in out.iter_mut() {
-                *s = (*s as f32 * vol).clamp(-32768.0, 32767.0) as i16;
-            }
-        }
-        sh.remote_level.store(gate::rms(out));
+        sh.remote_level.store(level_then_volume(out, vol));
         // The local mute beep is mixed in after measuring the remote level,
         // so it never counts as "the other person talking".
         match sh.beep.swap(0, Ordering::Relaxed) {
@@ -1082,6 +1077,20 @@ fn start_audio(
         s.render = Some(ren_info);
     });
     Ok(AudioIo { stop, threads })
+}
+
+/// Applies the volume to `out` and returns the level it had *before* that:
+/// the gate's reference for the other person's voice in our mic. That voice
+/// comes through the room, so turning her down here does not make it softer
+/// (measured after the volume, ducking faded out with the slider).
+fn level_then_volume(out: &mut [i16], vol: f32) -> f32 {
+    let level = gate::rms(out);
+    if (vol - 1.0).abs() > 1e-3 {
+        for s in out.iter_mut() {
+            *s = (*s as f32 * vol).clamp(-32768.0, 32767.0) as i16;
+        }
+    }
+    level
 }
 
 /// Short sine with a smooth envelope, mixed into the local headset only.
@@ -1701,6 +1710,19 @@ mod tests {
         // Own measurement (A side): frozen, not bypassed, nothing saved.
         slot.measurement(false, true);
         assert!(slot.gate.is_frozen() && !slot.gate.is_bypassed() && slot.saved.is_none());
+    }
+
+    #[test]
+    fn ducking_reference_ignores_the_volume_slider() {
+        let quiet = tone(480, 0.45);
+        let full = level_then_volume(&mut quiet.clone(), 1.0);
+        assert!(full > 0.3);
+        for vol in [0.0, 0.25, 2.0] {
+            let mut out = quiet.clone();
+            assert_eq!(level_then_volume(&mut out, vol), full);
+            let after = gate::rms(&out);
+            assert!((after - (full * vol).min(1.0)).abs() < 0.05 * (1.0 + vol));
+        }
     }
 
     #[test]

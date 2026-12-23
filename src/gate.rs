@@ -36,7 +36,7 @@
 //!   `remote level × ratio` as the *predicted bleed*. While she talks, the gate
 //!   only opens when the mic is at least 8 dB above that prediction (D15). Our
 //!   own voice, centimetres from the mic, clears that easily; hers does not.
-//!   The ratio is the running median of *50 ms peaks* of mic and reference, so
+//!   The ratio is a running low quantile (30 %) of *50 ms peaks* of mic and reference, so
 //!   a reference that leads or lags the acoustic bleed by up to ~30 ms (her
 //!   voice reaches our mic through the air in ~5 ms, our headset only after
 //!   network + playout delay) is still learned correctly. Below the bleed
@@ -123,10 +123,13 @@ const RATIO_FAST_STEP_DB: f32 = 0.25;
 const RATIO_SLOW_STEP_DB: f32 = 0.1;
 /// Number of learned frames (2 s of her speech) that use the fast step.
 const RATIO_FAST_FRAMES: u32 = 400;
-/// Which quantile of the per-frame ratio is tracked. 0.5 = median: frames in
-/// which we talk too (double talk) are outliers *above* the bleed ratio, and
-/// the median ignores them as long as they are under half of her talk time.
-const RATIO_QUANTILE: f32 = 0.5;
+/// Which quantile of the per-frame ratio is tracked. Frames in which we talk
+/// too (double talk) are outliers *above* the bleed ratio. The median (0.5)
+/// ignored them only while they were under half of her talk time; in lively
+/// conversation it crept up and then the gate cut our own voice (36 % of it
+/// when both talk all the time). The 30 % quantile stays on the bleed itself
+/// and leaks less than 1 dB more of her voice; see `conversation_benchmark`.
+const RATIO_QUANTILE: f32 = 0.3;
 /// Samples this far above the estimate are almost certainly our own voice
 /// (double talk) rather than her bleed. They still pull the estimate up, but
 /// with only this weight, so a long stretch of double talk cannot drag the
@@ -1244,5 +1247,97 @@ mod tests {
         g.restore(&saved);
         assert_eq!(g.snapshot(), saved);
         assert!((g.floor_db() + 60.0).abs() < 3.0, "{}", g.floor_db());
+    }
+
+    /// Result of one simulated conversation (last 40 of 60 s).
+    #[derive(Debug, Clone, Copy)]
+    struct Talk {
+        /// Energy of our own voice that got through, 0..1.
+        own: f32,
+        /// Part of our voiced time that was cut (gain < 0.5), 0..1.
+        cut: f32,
+        /// Her voice leaking back, dB relative to what we hear of her.
+        leak_db: f32,
+        ratio_db: f32,
+    }
+
+    /// 60 s of conversation in one room. `overlap`: part of the sentences in
+    /// which both talk at once (the rest alternates). Levels in dBFS while
+    /// voiced; the reference lags the bleed by 20 ms, as in reality.
+    fn conversation(seed: u64, overlap: f32, bleed_db: f32, own_db: f32, her_db: f32) -> Talk {
+        let n = 60 * SR;
+        let (mut hers, _) = speech(seed, n, her_db, Some((0.2, 0.6)));
+        let (mut own, mut voiced) = speech(seed + 1, n, own_db, Some((0.2, 0.6)));
+        // Turns of 2.5 s: both, or one of the two.
+        let mut r = Lcg(seed + 2);
+        let turn = SR * 5 / 2;
+        let mut mine = false;
+        for t in 0..n / turn {
+            let span = t * turn..(t + 1) * turn;
+            if r.unit() < overlap {
+                continue;
+            }
+            mine = !mine;
+            if mine {
+                hers[span].fill(0.0);
+            } else {
+                own[span.clone()].fill(0.0);
+                voiced[span].fill(false);
+            }
+        }
+        let bleed: Vec<f32> = hers.iter().map(|x| x * db_to_amp(bleed_db)).collect();
+        let mic = add(&add(&bleed, &own), &noise(seed + 3, n, -62.0));
+        let mut g = Gate::new(SR as u32);
+        let gains = run(&mut g, &mic, Some((&hers, ms(20.0) as isize)));
+        let range = 20 * SR..n;
+        // Loud part of the syllables only: their soft edges are inaudible.
+        let loud = db_to_amp(own_db - 6.0);
+        let (mut cut, mut total) = (0usize, 0usize);
+        for i in range.clone() {
+            if voiced[i] && own[i].abs() > loud {
+                total += 1;
+                cut += (gains[i] < 0.5) as usize;
+            }
+        }
+        let leak: f32 = range
+            .clone()
+            .map(|i| (bleed[i] * gains[i]).powi(2))
+            .sum::<f32>();
+        let heard: f32 = range.clone().map(|i| hers[i] * hers[i]).sum::<f32>();
+        Talk {
+            own: passed(&own, &gains, range),
+            cut: cut as f32 / total.max(1) as f32,
+            leak_db: pow_to_db(leak / heard.max(1e-12)),
+            ratio_db: g.bleed_ratio_db(),
+        }
+    }
+
+    /// Lively conversation must not make the gate cut our own voice, and her
+    /// voice must stay out of our mic just as well as before. With the median
+    /// as learning target the first two "both talk" cases were cut 36 %.
+    #[test]
+    fn conversation_benchmark() {
+        // (own dBFS, her dBFS, bleed dB, overlap) -> max cut, max leak dB.
+        for (own_db, her_db, bleed_db, overlap, max_cut, max_leak) in [
+            (-20.0, -20.0, -15.0, 1.0, 0.12, -18.0),
+            (-30.0, -20.0, -25.0, 1.0, 0.12, -28.0),
+            (-20.0, -20.0, -15.0, 0.3, 0.06, -21.0),
+            (-20.0, -20.0, -15.0, 0.0, 0.03, -25.0),
+            (-30.0, -20.0, -25.0, 0.0, 0.03, -35.0),
+            (-20.0, -20.0, -35.0, 0.6, 0.01, -37.0),
+        ] {
+            let t = conversation(500, overlap, bleed_db, own_db, her_db);
+            println!(
+                "own {own_db} her {her_db} bleed {bleed_db} overlap {:.0} %: own voice \
+                 passed {:.1} %, cut {:.1} %, leak {:.1} dB, ratio {:.1} dB",
+                overlap * 100.0,
+                t.own * 100.0,
+                t.cut * 100.0,
+                t.leak_db,
+                t.ratio_db
+            );
+            assert!(t.cut < max_cut, "cut {}", t.cut);
+            assert!(t.leak_db < max_leak, "leak {}", t.leak_db);
+        }
     }
 }
