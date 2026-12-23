@@ -43,3 +43,13 @@
 - Change: a shadow calculation in the playout; after the conversation the log says how many ms the experiment would have saved and how many extra ticks it would have cost.
 - Evidence: 8 model scenarios, 3 x 1 hour each, forecast against really switching it on (table in `docs/latency-research.md` F). Permanent short test.
 - Lesson: an hour of model time costs 13 s optimised; the first debug run was stopped after 6 minutes.
+
+### 03:40 B29 — Fill dropouts with voice instead of silence → done (experiment)
+- Change: `src/conceal.rs`, experiment `conceal_pitch`, off by default. No delay.
+- Evidence: 51 holes in 50 minutes of synthetic speech through the real playout; worst 10 ms within 40 ms of a hole changes 10.7 dB in sound, as much as normal speech does (11.0 dB); with silence 48.8 dB.
+- Discovery round: prior art, dependencies, security. Radio of the Nova 5: one review measured about 15 ms, nothing software can remove.
+
+### 03:56 B31 — Second hole after every dropout → fixed (default behaviour)
+- Found because the test of B29 stayed below its threshold: not the threshold but the controller was wrong.
+- Two guesses of mine about the dip were wrong first (period of the test tone, cross-fade out of phase); printing the counters showed it.
+- Tried three variants in the model; the one that also drops the 1 ms reserve is 0.7 ms faster but has 80 instead of 66 dropouts, so not taken.

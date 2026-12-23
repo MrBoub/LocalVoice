@@ -62,6 +62,9 @@ pub struct Experiments {
     /// Capture: turns down steady room noise per frequency band while the
     /// gate is open (`crate::denoise`), without adding delay.
     pub noise_expander: bool,
+    /// Playout: fills a hole in the voice with more of the same voice
+    /// instead of silence (`crate::conceal`).
+    pub conceal_pitch: bool,
 }
 
 /// UI description of one experiment.
@@ -197,6 +200,17 @@ pub const LIST: &[ExperimentInfo] = &[
             Risico: korte tikjes als de aanvoer onregelmatiger is dan het model denkt; de headroom vangt dat dan op.",
         get: |e| e.lattice_reserve,
         set: |e, v| e.lattice_reserve = v,
+    },
+    ExperimentInfo {
+        key: "conceal_pitch",
+        group: DROPOUTS,
+        label: "Tikjes wegwerken",
+        description: "Een hapering van een paar ms is nu even stil, en dat klinkt als een tikje. \
+            Hiermee wordt het gat gevuld door de stem van vlak ervoor te herhalen, zoals \
+            telefoonverbindingen doen. Kost geen vertraging. Alleen gemeten met nagebootste spraak: \
+            luister of het prettiger klinkt.",
+        get: |e| e.conceal_pitch,
+        set: |e, v| e.conceal_pitch = v,
     },
     ExperimentInfo {
         key: "stat_headroom",

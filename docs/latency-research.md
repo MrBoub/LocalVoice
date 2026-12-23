@@ -167,6 +167,8 @@ Elke underrun is een hoorbaar gaatje. 3,5 ms winnen voor 12× zoveel gaatjes is 
   | 600 s, tot 15 ms | 10 → 3 ms excl. | 5,7 ms | 4,9 / 5,0 ms | 10 → 13 / 13 |
   | 600 s, tot 15 ms | 3 → 10 ms | 2,0 ms | 1,8 / 1,8 ms | 6 → 10 / 10 |
 
+  **Fout gevonden (2026-12-23):** na een underrun voegde de regelaar bij het volgende meetvenster nog eens 1–2 ms stilte in, terwijl de underrun de buffer al had bijgevuld. Een tweede gaatje dus. Weggehaald. Model, 4 soorten gaten × 2 apparaatcombinaties × 3 × 0,5 uur: vertraging gelijk (gem. 30,9 → 31,0 ms), underruns 66 → 63, ingevoegde stilte 214 → 82 ms. Met `stat_headroom`: underruns 142 → 139, stilte 412 → 140 ms. Ook de +1 ms reserve weglaten die erbij hoort geeft 0,7 ms winst maar 80 underruns; dat is niet gedaan.
+
   Lees: bij zeldzame gaten is het pure winst (5 ms voor 1 extra tikje per uur), bij gaten elke halve minuut niet.
 * **Bron aanpakken:** het gat zit in de radio van de *mic*. Een korter USB-pad (dongle aan een voorpoort of verlengkabel, zodat de dongle vrij zicht heeft op de headset, weg van USB 3-poorten vanwege 2,4 GHz-storing) helpt waarschijnlijk meer dan elke buffer-truc.
 

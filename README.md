@@ -52,6 +52,8 @@ Het artifact bevat twee bestanden uit dezelfde code:
 
 **Ruis dempen (experiment):** tabblad **Geavanceerd**, Experimenten, groep "Minder ruis", op de pc met de ruizige microfoon. Voegt geen merkbare vertraging toe (0,02 ms), maar is alleen met nagebootste spraak gemeten.
 
+**Tikjes wegwerken (experiment):** groep "Bij haperingen". Vult een gat van een paar ms met de voortzetting van de stem in plaats van stilte, zonder vertraging. Samen met "Sneller terug naar kort na een hapering" kan de buffer korter blijven; na elk gesprek van een halve minuut of langer staat in de log en onder Statistieken wat dat bij jullie zou schelen.
+
 **Automatisch vergelijken:** knop op het tabblad **Geavanceerd**. Probeert de experimenten die op die pc vertraging kunnen schelen na elkaar en laat de andere pc telkens de echte rondetijd meten (2 à 3 minuten). Druk hem in op de pc met de traagste headset en houd intussen de microfoon van die headset tegen de eigen oorschelp. De knop zet zelf niets blijvend aan.
 
 **Na een fout:** crasht LocalVoice, dan staat de oorzaak in het logbestand (regel `CRASH:`) en start het zichzelf opnieuw.
@@ -102,6 +104,7 @@ src/
   crypto.rs, crypto/ X25519-identiteit, Noise XX (koppelen + code), Noise KK (sessie), AEAD, replay-venster
   measure.rs, roundtrip.rs   rondetijd meten met chirps
   compare.rs         automatisch vergelijken van experimenten
+  conceal.rs         gaten in de stem opvullen (experiment)
   denoise.rs         ruis dempen zonder vertraging (experiment)
   tally.rs           samenvatting per gesprek
   playout.rs         jitterbuffer-sturing, resampler, klokdrift-regelaar, verlies-maskering

@@ -6,6 +6,7 @@ pub mod app;
 pub mod audio;
 pub mod cli;
 pub mod compare;
+pub mod conceal;
 pub mod config;
 pub mod crypto;
 pub mod denoise;

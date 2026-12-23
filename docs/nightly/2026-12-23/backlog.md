@@ -1,6 +1,6 @@
 # Backlog — nachtrun 2026-12-23
 
-Lens usage this run: performance 1 · latency 1 · robustness 2 · tests 1 · observability 1 · ux 2 · field 1 · prior-art 0 · deps 0 · security 0 · simplify 0 · roadmap 1 · instruments 2 · portability 1
+Lens usage this run: performance 1 · latency 1 · robustness 2 · tests 1 · observability 1 · ux 2 · field 1 · prior-art 1 · deps 1 · security 1 · simplify 0 · roadmap 1 · instruments 2 · portability 1
 
 Status: `ready` · `doing` · `done` · `parked` · `dropped`
 
@@ -34,3 +34,6 @@ Status: `ready` · `doing` · `done` · `parked` · `dropped`
 | B26 | dropped | - | latency | network thread without MMCSS priority | - | wrong lead: it already has it (`engine.rs`, `NetThread::run`) |
 | B27 | done | 16 | instruments | is `stat_headroom` worth it on the real headsets? Forecast it during a normal conversation | model: forecast vs really on | gain within 1.8 ms (mostly < 0.5), ticks within 15 %; line in log and window |
 | B28 | dropped | - | latency | ignore dropouts of the first seconds after a restart | - | already ignored for 2 s; longer has no field evidence, B27 will show it |
+| B29 | done | 14 | prior-art | fill holes with the last pitch period (G.711 Appendix I) instead of silence | synthetic speech through the real playout, `examples/conceal.rs` | sound change around a hole 48.8 -> 10.7 dB; normal speech 11.0 dB; experiment, default off |
+| B30 | dropped | - | security | `snow` 0.9.6: open advisories? | RustSec search | only RUSTSEC-2024-0011, fixed in 0.9.5 |
+| B31 | done | 20 | field | after a dropout the controller inserts another 1-2 ms of silence although the buffer is full again (found while testing B29) | model, 48 runs of half an hour | fixed in the default behaviour: inserted silence -62 %, same delay, dropouts 66 -> 63 |

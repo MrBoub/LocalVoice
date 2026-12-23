@@ -283,6 +283,10 @@ pub struct Playout {
     experiments: crate::experiments::Experiments,
     pub jb: JitterBuffer,
     frame: Frame,
+    /// Experiment `conceal_pitch`.
+    conceal: crate::conceal::Concealer,
+    /// `frame` is made-up sound although it came as [`Pop::Audio`].
+    filled: bool,
     pos: usize,
     last_peak: i16,
     gain: f32,
@@ -291,6 +295,9 @@ pub struct Playout {
     primed: bool,
     in_underrun: bool,
     empty_run: usize,
+    /// An underrun ended in this window: the silence it played has already
+    /// refilled the buffer.
+    ran_dry: bool,
     headroom: f64,
     remote_period: usize,
     render_period: usize,
@@ -355,6 +362,8 @@ impl Playout {
             experiments: Default::default(),
             jb: JitterBuffer::new(),
             frame: [0; FRAME_SAMPLES],
+            conceal: Default::default(),
+            filled: false,
             pos: FRAME_SAMPLES,
             last_peak: 0,
             gain: 0.0,
@@ -363,6 +372,7 @@ impl Playout {
             primed: false,
             in_underrun: false,
             empty_run: 0,
+            ran_dry: false,
             headroom: 0.0,
             remote_period: FRAME_SAMPLES,
             render_period: FRAME_SAMPLES,
@@ -513,7 +523,12 @@ impl Playout {
             if self.stall_pending == 0 {
                 self.stall_wait = 0;
             }
-            self.frame.fill(0);
+            if self.experiments.conceal_pitch {
+                self.conceal.hole(&mut self.frame);
+                self.filled = true;
+            } else {
+                self.frame.fill(0);
+            }
             return Pop::Audio;
         }
         loop {
@@ -562,6 +577,10 @@ impl Playout {
                     }
                     self.in_underrun = false;
                     self.empty_run = 0;
+                    self.ran_dry = true;
+                }
+                if self.experiments.conceal_pitch && !std::mem::take(&mut self.filled) {
+                    self.conceal.real(&mut self.frame);
                 }
                 self.last_peak = self
                     .frame
@@ -575,6 +594,10 @@ impl Playout {
             Pop::Lost => {
                 // `self.frame` still holds the previous frame: replay it fading out.
                 self.stats.concealed += 1;
+                if self.experiments.conceal_pitch {
+                    self.conceal.hole(&mut self.frame);
+                    return;
+                }
                 self.gain_target = 0.0;
                 self.gain_step = FADE_OUT_STEP;
             }
@@ -586,6 +609,10 @@ impl Playout {
                     self.in_underrun = true;
                 }
                 self.empty_run += FRAME_SAMPLES;
+                if self.experiments.conceal_pitch {
+                    self.conceal.hole(&mut self.frame);
+                    return;
+                }
                 self.gain_target = 0.0;
                 self.gain_step = FADE_OUT_STEP;
             }
@@ -670,11 +697,16 @@ impl Playout {
         let target = self.target();
         self.stats.target = target;
         self.stats.headroom = self.headroom as usize;
+        let ran_dry = std::mem::take(&mut self.ran_dry);
         if self.primed && trough < JITTER_RESERVE && self.stall_pending == 0 {
             // Dangerously close to empty (a dip the slow controller cannot
             // catch in time): insert silence in the next pause. Dips down to
-            // the target minus one period are expected and left alone.
-            self.stall_pending = (2 * JITTER_RESERVE - trough).div_ceil(FRAME_SAMPLES);
+            // the target minus one period are expected and left alone. Not
+            // after an underrun: the silence it played did the same already,
+            // a second helping was one more hole and more delay.
+            if !ran_dry {
+                self.stall_pending = (2 * JITTER_RESERVE - trough).div_ceil(FRAME_SAMPLES);
+            }
             self.skip_pending = 0;
             // A near-empty dip means the reserve was too small (wireless
             // headsets deliver mic audio in irregular bursts): add 1 ms, so we
@@ -1215,6 +1247,52 @@ mod tests {
                 assert_eq!(p.stats.headroom, 0, "and it must be forgotten");
             }
         }
+    }
+
+    /// Quietest 3 ms after 60 s of a steady voice with one 12 ms delivery
+    /// gap, relative to the voice.
+    fn dip_of_a_hole(e: crate::experiments::Experiments) -> (f32, PlayoutStats) {
+        let mut p = Playout::new();
+        p.set_experiments(e);
+        p.set_render_period(144);
+        let (mut out, mut played) = ([0i16; 144], Vec::new());
+        let (mut seq, mut held) = (0u64, 0);
+        for n in 0..25_000 {
+            held += 3;
+            if !(20_000..20_004).contains(&n) {
+                for _ in 0..held {
+                    let mut f = [0i16; FRAME_SAMPLES];
+                    for (i, s) in f.iter_mut().enumerate() {
+                        let t = (seq as usize * FRAME_SAMPLES + i) as f32 / SAMPLE_RATE as f32;
+                        // One period = one render, so its level is steady.
+                        *s = ((t * 1000.0 / 3.0).fract() * 16_000.0 - 8_000.0) as i16;
+                    }
+                    p.push(seq, 144, &f);
+                    seq += 1;
+                }
+                held = 0;
+            }
+            p.render(&mut out);
+            if n > 19_000 {
+                played.push(crate::gate::rms(&out));
+            }
+        }
+        let usual = played[0];
+        let lowest = played.iter().copied().fold(f32::MAX, f32::min);
+        (lowest / usual, p.stats)
+    }
+
+    #[test]
+    fn conceal_pitch_fills_the_hole_and_counts_it() {
+        let (plain, a) = dip_of_a_hole(Default::default());
+        let (filled, b) = dip_of_a_hole(exp(|e| e.conceal_pitch = true));
+        println!("lowest level: silence {plain:.2}, filled {filled:.2}");
+        assert!(plain < 0.1 && filled > 0.9);
+        // The silence of an underrun refills the buffer; no second helping.
+        assert_eq!((a.stalled_frames, b.stalled_frames), (0, 0));
+        // Only the sound differs, not the bookkeeping.
+        assert_eq!((a.underruns, a.headroom), (b.underruns, b.headroom));
+        assert!(b.underruns > 0);
     }
 
     #[test]

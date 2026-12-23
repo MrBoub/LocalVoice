@@ -86,14 +86,19 @@ impl Tally {
         let n = self.readings.max(1) as f64;
         let (now, then) = (self.reserve_sum / n, self.forecast_sum / n);
         (now - then >= WORTH_MS).then(|| {
-            format!(
+            let mut text = format!(
                 "Reserve voor haperingen gem. {now:.1} ms. Met het experiment \"{}\": gem. \
                  {then:.1} ms, dus {:.1} ms sneller, met naar schatting {} tikjes i.p.v. {}",
                 crate::experiments::label("stat_headroom"),
                 now - then,
                 self.dry.total,
                 self.underruns.total
-            )
+            );
+            if self.dry.total > self.underruns.total {
+                let fill = crate::experiments::label("conceal_pitch");
+                text.push_str(&format!(". Zet dan ook \"{fill}\" aan"));
+            }
+            text
         })
     }
 
@@ -191,7 +196,7 @@ mod tests {
             line.contains("gem. 6.0 ms") && line.contains("4.0 ms sneller"),
             "{line}"
         );
-        assert!(line.ends_with("2 tikjes i.p.v. 1"), "{line}");
+        assert!(line.contains("2 tikjes i.p.v. 1. Zet dan ook"), "{line}");
         // Hardly any difference: not worth a line.
         let mut t = Tally::default();
         for _ in 0..6000 {
