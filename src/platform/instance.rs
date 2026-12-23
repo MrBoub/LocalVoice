@@ -113,13 +113,6 @@ impl SingleInstance {
         let ms = timeout.as_millis().min(u32::MAX as u128 - 1) as u32;
         unsafe { WaitForSingleObject(show.0, ms) == WAIT_OBJECT_0 }
     }
-
-    /// Raw handle of the auto-reset show event, for
-    /// `MsgWaitForMultipleObjects` in a message loop. Valid while `self`
-    /// lives; do not close it.
-    pub fn show_event(&self) -> Option<HANDLE> {
-        self.show.as_ref().map(|h| h.0)
-    }
 }
 
 /// Asks the running instance to show itself. Returns false if no instance

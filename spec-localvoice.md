@@ -349,6 +349,8 @@ Audio is in CI niet echt te testen. Daarom werken we in twee lagen:
 | D60 | Klokregelaar (standaardgedrag) | Stuurt op de op-twee-na-laagste vulling van 2 s i.p.v. de laagste, voor zover de headroom de dip dekt. Experiment `robust_trough` vervalt | De regelaar liep bij regelmatige dips weg naar -1000 ppm en gooide zijn eigen extra geluid weg. Model: 1,7-2,5 ms sneller, 99%-grens 2-8 ms lager. Keerzijde: bij haperingen boven 20 ms meer tikjes (37 → 69 per uur) | Drift Accepted | 2026-12-23 |
 | D61 | Achterstand in de buffer (standaardgedrag) | Meer dan 20 ms te veel gedurende 0,5 s: direct weg, uiterlijk na nog 0,5 s ook midden in een woord | Na een hapering bleef de vertraging 2-4 s te hoog | Drift Accepted | 2026-12-23 |
 | D62 | Begin van een onderbreking (standaardgedrag) | Laatste frame achterstevoren uitdoven; overgang van 1 ms bij weggegooide frames | De sprong aan het begin was zelf een tik: 10574 → 314 in de test | Drift Accepted | 2026-12-23 |
+| D63 | Dempen en volume | Overgang over 1 ms (dempen) of één blok (volumeschuif) in plaats van een stap | Dempen midden in een woord gaf een tik bij de ander | Drift Accepted | 2026-12-23 |
+| D64 | Advies na een gesprek | Knop "Probeer …" onder Geavanceerd als het gesprek (vanaf 2 min) volgens de voorspelling 1,5 ms of meer sneller had gekund | De voorspelling stond alleen als tekst in de statistieken, je moest zelf de goede schakelaar zoeken | Drift Accepted | 2026-12-23 |
 
 ---
 

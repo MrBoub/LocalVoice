@@ -1127,8 +1127,10 @@ impl Control {
             }
             text
         });
+        let advice = self.tally.advice(&self.backend.experiments);
         let hearing_self = self.engine.hearing_self();
         self.side.update(|s| {
+            s.advice = advice;
             s.mic_name = open_name(&st.capture).into();
             s.out_name = open_name(&st.render).into();
             s.status = status;

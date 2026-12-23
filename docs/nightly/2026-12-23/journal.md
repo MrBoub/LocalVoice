@@ -77,3 +77,8 @@
 - Both are default behaviour, each with a test that fails on the old code.
 - Synthetic speech, a radio gap every 2 s, default settings: audible jumps 829 -> 3 per hour (B37 and B39 together).
 - My first version of the hole test had a jump in its own test signal; fixed in the test signal, threshold unchanged.
+
+### 06:28 B40-B42 — Discovery round (simplify, field, ux); smooth mute and volume, advice button → done
+- Same step measurement as for the holes, now on the other transitions.
+- Advice button seen, clicked and followed in the lab with the real exe.
+- Lab: PC B once did not start because the previous instance still held the port; the app said so in the log. Lab problem (stop and start within 0.5 s), not changed.

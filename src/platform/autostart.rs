@@ -133,12 +133,6 @@ mod imp {
         delete_value(VALUE_NAME)
     }
 
-    /// True when a Run entry named `LocalVoice` exists (whatever it points to;
-    /// see [`refresh`] for a moved exe). Use this for the checkbox state.
-    pub fn is_enabled() -> Result<bool> {
-        Ok(read_value(VALUE_NAME)?.is_some())
-    }
-
     /// If autostart is enabled but points to another path (the portable exe
     /// was moved or renamed), rewrite it for the current exe. Call once at
     /// startup. Returns whether the value was rewritten.

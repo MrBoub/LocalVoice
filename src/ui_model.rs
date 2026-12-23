@@ -244,6 +244,9 @@ pub struct UiSnapshot {
     pub measuring_here: bool,
     /// Summary of this conversation ([`crate::tally`]), after half a minute.
     pub conversation: Option<String>,
+    /// Experiment that would make this conversation faster (key, ms); see
+    /// [`crate::tally::Tally::advice`].
+    pub advice: Option<(&'static str, f64)>,
     /// "Hoor jezelf" is on.
     pub hearing_self: bool,
     /// Measuring for the other PC's comparison: chirps instead of our voice.
@@ -368,6 +371,7 @@ impl Default for UiSnapshot {
             round_trip: RoundTripView::Idle,
             measuring_here: false,
             conversation: None,
+            advice: None,
             hearing_self: false,
             helping: false,
             compare: CompareView::Idle,

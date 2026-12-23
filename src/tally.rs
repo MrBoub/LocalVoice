@@ -57,6 +57,10 @@ const FORECASTS: [&str; 2] = ["stat_headroom", "lean_reserve"];
 /// Below this a shorter reserve is not worth mentioning.
 const WORTH_MS: f64 = 0.5;
 
+/// Advice needs a clear gain, measured for a while.
+const ADVICE_MS: f64 = 1.5;
+const ADVICE_AFTER: Duration = Duration::from_secs(120);
+
 /// Right after connecting the buffer still fills: not counted.
 const START_UP: Duration = Duration::from_secs(5);
 
@@ -89,6 +93,24 @@ impl Tally {
         }
     }
 
+    /// Average reserve now, and how much less each of [`FORECASTS`] needs.
+    fn gains(&self) -> (f64, [f64; 2]) {
+        let n = self.readings.max(1) as f64;
+        let now = self.reserve_sum / n;
+        (now, self.forecast_sum.map(|s| now - s / n))
+    }
+
+    /// The experiment that this conversation would have gained most from
+    /// (key, ms), if it is worth a button.
+    pub fn advice(&self, on: &Experiments) -> Option<(&'static str, f64)> {
+        if on.stat_headroom || on.lean_reserve || self.time < ADVICE_AFTER {
+            return None;
+        }
+        let gain = self.gains().1;
+        let best = usize::from(gain[1] > gain[0]);
+        (gain[best] >= ADVICE_MS).then_some((FORECASTS[best], gain[best]))
+    }
+
     /// What a shorter reserve ([`FORECASTS`]) would have done in this
     /// conversation; `None` if it would not have mattered. `on`: the
     /// experiments used, because with one of these on there is no forecast.
@@ -96,9 +118,7 @@ impl Tally {
         if on.stat_headroom || on.lean_reserve {
             return None;
         }
-        let n = self.readings.max(1) as f64;
-        let now = self.reserve_sum / n;
-        let gain = self.forecast_sum.map(|s| now - s / n);
+        let (now, gain) = self.gains();
         if gain.iter().all(|g| *g < WORTH_MS) {
             return None;
         }
@@ -217,6 +237,8 @@ mod tests {
                 ],
             };
             t.add(STEP, 20.0, 0, r);
+            // Not before there is something to go on.
+            assert_eq!(t.advice(&Experiments::default()).is_some(), i >= 1199);
         }
         let off = Experiments::default();
         let line = t.reserve_line(&off).unwrap();
@@ -228,6 +250,9 @@ mod tests {
             ..off
         };
         assert_eq!(t.reserve_line(&on), None);
+        let (key, ms) = t.advice(&off).unwrap();
+        assert_eq!((key, ms.round()), ("lean_reserve", 6.0));
+        assert_eq!(t.advice(&on), None);
         // Hardly any reserve: not worth a line.
         let mut t = Tally::default();
         for _ in 0..6000 {
@@ -238,5 +263,6 @@ mod tests {
             t.add(STEP, 20.0, 0, r);
         }
         assert_eq!(t.reserve_line(&off), None);
+        assert_eq!(t.advice(&off), None);
     }
 }

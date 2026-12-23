@@ -377,6 +377,7 @@ fn advanced_page(sh: &mut Shell, ui: &mut egui::Ui) {
 
     ui.add_space(8.0);
     compare_group(sh, ui);
+    advice_button(sh, ui);
 
     ui.add_space(8.0);
     experiments_section(sh, ui);
@@ -430,6 +431,32 @@ fn advanced_page(sh: &mut Shell, ui: &mut egui::Ui) {
     forget_section(sh, ui);
     ui.add_space(4.0);
     ui.weak(format!("LocalVoice {}", crate::VERSION));
+}
+
+/// One click to try what this conversation would have gained from.
+fn advice_button(sh: &mut Shell, ui: &mut egui::Ui) {
+    let Some((key, ms)) = sh.snapshot.advice else {
+        return;
+    };
+    let Some(info) = crate::experiments::LIST.iter().find(|i| i.key == key) else {
+        return;
+    };
+    ui.add_space(8.0);
+    let text = format!("Probeer \"{}\" ({ms:.0} ms sneller)", info.label);
+    if ui
+        .button(text)
+        .on_hover_text(format!(
+            "Schatting uit dit gesprek. Uitzetten kan altijd weer bij Experimenten.\n\n{}",
+            info.description
+        ))
+        .clicked()
+    {
+        let mut e = sh.config.experiments;
+        (info.set)(&mut e, true);
+        sh.edit_config(|c| c.experiments = e);
+        sh.send(UiCommand::SetExperiments(e));
+        sh.set_info(&format!("Aangezet: {}", info.label));
+    }
 }
 
 /// "Experimenten": night-run toggles, all off by default, local only.

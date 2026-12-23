@@ -921,6 +921,11 @@ fn start_audio(
     let mut counter = 0u64;
     let mut hp = crate::filter::HighPass::new(HIGH_PASS_HZ, SAMPLE_RATE);
     let mut hp_on = false;
+    let mut mute_gain = if shared.muted.load(Ordering::Relaxed) {
+        0.0
+    } else {
+        1.0
+    };
     // "Hoor jezelf": from the capture to the render thread.
     let (mut self_tx, self_rx) = rtrb::RingBuffer::<i16>::new(SelfVoice::CAPACITY);
     let mut denoiser = (shared.experiments.lock().unwrap())
@@ -990,9 +995,13 @@ fn start_audio(
                     let _ = self_tx.push(*s); // full: the headset stands still
                 }
             }
-            if sh.muted.load(Ordering::Relaxed) {
-                frame.fill(0);
-            }
+            // Fades over this one frame: muting mid-word must not click.
+            let gain = if sh.muted.load(Ordering::Relaxed) {
+                0.0
+            } else {
+                1.0
+            };
+            fade(&mut frame, std::mem::replace(&mut mute_gain, gain), gain);
             if measuring {
                 // Never waits: if the control thread holds it (install or
                 // removal), this frame simply carries the mic.
@@ -1132,14 +1141,31 @@ fn start_audio(
 /// the gate's reference for the other person's voice in our mic. That voice
 /// comes through the room, so turning her down here does not make it softer
 /// (measured after the volume, ducking faded out with the slider).
+///
+/// A moved slider is followed gradually over `out`; block by block it
+/// crackles.
 fn level_then_volume(out: &mut [i16], vol: f32, limiter: &mut Limiter) -> f32 {
     let level = gate::rms(out);
-    if (vol - 1.0).abs() > 1e-3 {
-        for s in out.iter_mut() {
+    let from = limiter.volume.replace(vol).unwrap_or(vol);
+    if (vol - 1.0).abs() > 1e-3 || from != vol {
+        let step = (vol - from) / out.len().max(1) as f32;
+        for (i, s) in out.iter_mut().enumerate() {
+            let vol = from + step * (i + 1) as f32;
             *s = limiter.step(*s as f32 * vol) as i16;
         }
     }
     level
+}
+
+/// Gain that goes from `from` to `to` over `frame`.
+fn fade(frame: &mut [i16], from: f32, to: f32) {
+    if from == 1.0 && to == 1.0 {
+        return;
+    }
+    let step = (to - from) / frame.len().max(1) as f32;
+    for (i, s) in frame.iter_mut().enumerate() {
+        *s = (*s as f32 * (from + step * (i + 1) as f32)) as i16;
+    }
 }
 
 /// Keeps a volume above 100 % from clipping: a shout is turned down instead
@@ -1148,6 +1174,8 @@ fn level_then_volume(out: &mut [i16], vol: f32, limiter: &mut Limiter) -> f32 {
 #[derive(Default)]
 struct Limiter {
     peak: f32,
+    /// Volume at the end of the previous block.
+    volume: Option<f32>,
 }
 
 impl Limiter {
@@ -1876,6 +1904,35 @@ mod tests {
             let after = gate::rms(&out);
             assert!((after - (full * vol).min(1.0)).abs() < 0.05 * (1.0 + vol));
         }
+    }
+
+    /// Muting and moving the volume slider while someone talks: no steps.
+    #[test]
+    fn mute_and_volume_do_not_click() {
+        let sine: Vec<i16> = (0..4800)
+            .map(|i| (9000.0 * (i as f64 * 0.0271 + 1.0).sin()) as i16)
+            .collect();
+        let steepest = |x: &[i16]| {
+            (x.windows(2).map(|w| (w[1] as i32 - w[0] as i32).abs()))
+                .max()
+                .unwrap()
+        };
+        let normal = steepest(&sine);
+        let (mut out, mut gain) = (sine.clone(), 1.0);
+        for (n, f) in out.chunks_mut(FRAME_SAMPLES).enumerate() {
+            let want = if (n / 10) % 2 == 1 { 0.0 } else { 1.0 };
+            fade(f, std::mem::replace(&mut gain, want), want);
+        }
+        assert!(out[11 * 48..20 * 48].iter().all(|s| *s == 0), "muted");
+        assert_eq!(out[21 * 48..30 * 48], sine[21 * 48..30 * 48], "untouched");
+        let muting = steepest(&out);
+        let (mut out, mut limiter) = (sine.clone(), Limiter::default());
+        for (n, f) in out.chunks_mut(144).enumerate() {
+            level_then_volume(f, [1.0, 0.8, 0.5, 0.3, 0.6][n % 5], &mut limiter);
+        }
+        let volume = steepest(&out);
+        println!("normal {normal}, muting {muting}, volume {volume}");
+        assert!(muting < normal * 2 && volume < normal * 2);
     }
 
     /// Share of a filtered-out sine that is left over (distortion).

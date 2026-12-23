@@ -450,12 +450,6 @@ pub(super) fn unsupported(what: &str) -> windows::core::Error {
 }
 
 impl Endpoint {
-    /// Opens the Windows default device (role eConsole) for `dir` in shared
-    /// mode. Must be called on a thread that holds a [`ComGuard`].
-    pub fn open_default(dir: Direction) -> Result<Self> {
-        Self::open_default_with(dir, ShareMode::Shared)
-    }
-
     /// Opens the Windows default device (role eConsole) for `dir` in `mode`.
     /// Must be called on a thread that holds a [`ComGuard`].
     ///

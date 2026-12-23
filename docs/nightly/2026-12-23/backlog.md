@@ -1,6 +1,6 @@
 # Backlog — nachtrun 2026-12-23
 
-Lens usage this run: performance 1 · latency 1 · robustness 3 · tests 1 · observability 1 · ux 2 · field 1 · prior-art 1 · deps 1 · security 1 · simplify 0 · roadmap 1 · instruments 2 · portability 1
+Lens usage this run: performance 1 · latency 1 · robustness 3 · tests 1 · observability 1 · ux 3 · field 1 · prior-art 1 · deps 1 · security 1 · simplify 1 · roadmap 1 · instruments 2 · portability 1
 
 Status: `ready` · `doing` · `done` · `parked` · `dropped`
 
@@ -45,3 +45,6 @@ Status: `ready` · `doing` · `done` · `parked` · `dropped`
 | B37 | done | 25 | robustness | **bug, default behaviour:** drift controller ran to -1000 ppm on regular dips and threw away its own audio | soak log; model; regression test fails on the old code | 2 ms less delay with dips, nothing thrown away; more ticks when stalls exceed 20 ms |
 | B38 | done | 15 | latency | after a freeze the delay stays high for 2-4 s (lab: VM pause, 260 ms in the buffer) | `a_backlog_is_gone_in_a_second` | 0.5-1.0 s |
 | B39 | done | 20 | field | every hole and forced skip starts with a step in the waveform: the tick itself | `holes_start_without_a_step`, `a_forced_skip_does_not_click` | step 10574 -> 314, skips 2350 -> 474; default behaviour |
+| B40 | done | 9 | field | other transitions that click: muting mid-word, volume slider | `mute_and_volume_do_not_click` | steps 301 and 245, plain tone 244 |
+| B41 | done | 6 | simplify | public functions nobody uses | search, Windows clippy | four removed |
+| B42 | done | 12 | ux | forecast of the conversation → one button to try that experiment | unit test, lab | lab: told 7.5 ms, measured 35 → about 26 ms on average (stuttering VM) |
