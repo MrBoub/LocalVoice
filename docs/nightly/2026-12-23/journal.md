@@ -92,3 +92,8 @@
 ### 07:10 B44 — All experiments on at once → done
 - First run failed completely: 0 tones found. I suspected `noise_expander` (a steady tone is noise to it); wrong. It was `short_clicks`: 10 ms fade-in against an onset detector that wants 1 ms. All other 13 on: all nine scenarios pass.
 - Test left as it is; the limit is written down in `docs/latency-research.md`.
+
+### 07:30 B45, B46 — Where does it stutter → done
+- **CPU with all sound experiments on** (real exe, Wine, one core): 15.6 → 18.4 %, all of it in the mic thread. Memory unchanged. No action.
+- **Gate in the first seconds:** her voice alone passes 5-15 % in the first 2 s, 0 % after that. When both talk 43 % of it passes, but then our own voice is there too. No change worth making; test removed.
+- **Counters:** in the lab the mic is "late" 32 times a second, because Wine delivers sound in chunks of 10 ms while it reports 3 ms. Real Windows numbers are unknown; the morning log will tell.

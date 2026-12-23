@@ -25,6 +25,7 @@ pub mod playout;
 pub mod protocol;
 pub mod remote;
 pub mod roundtrip;
+pub mod stalls;
 pub mod tally;
 #[cfg(windows)]
 pub mod ui;

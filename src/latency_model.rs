@@ -595,8 +595,14 @@ mod tests {
     /// per hour, and 2 ms more delay all the time.
     #[test]
     fn regular_dips_do_not_drive_the_controller_off() {
-        for (cap, ren, exclusive) in [(144, 144, true), (480, 144, true), (144, 480, false)] {
+        // Together with a real clock difference.
+        for (cap, ren, exclusive, ppm) in [
+            (144, 144, true, 0.0),
+            (480, 144, true, 200.0),
+            (144, 480, false, -200.0),
+        ] {
             let c = ModelCfg {
+                capture_ppm: ppm,
                 radio_gap_prob: cap as f64 / 48_000.0 / 5.0,
                 radio_gap_ms: 15.0,
                 seconds: 900.0,

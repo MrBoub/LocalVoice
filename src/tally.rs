@@ -7,10 +7,12 @@ use std::time::Duration;
 use crate::experiments::Experiments;
 use crate::playout::Would;
 use crate::protocol::SAMPLE_RATE;
+use crate::stalls::Stalls;
 
 /// Collects while connected; see [`Tally::line`].
 #[derive(Debug, Clone, Default)]
 pub struct Tally {
+    stalls: Stalls,
     time: Duration,
     delay_sum: f64,
     readings: u32,
@@ -91,6 +93,18 @@ impl Tally {
         for (sum, w) in self.forecast_sum.iter_mut().zip(&r.forecast) {
             *sum += w.headroom as f64 * 1000.0 / SAMPLE_RATE as f64;
         }
+    }
+
+    /// What came late since the previous call. Not while still starting up.
+    pub fn add_stalls(&mut self, more: &Stalls) {
+        if self.time >= START_UP {
+            self.stalls.add(more);
+        }
+    }
+
+    /// Where it stuttered, see [`crate::stalls`].
+    pub fn stalls_line(&self) -> String {
+        self.stalls.line()
     }
 
     /// Average reserve now, and how much less each of [`FORECASTS`] needs.

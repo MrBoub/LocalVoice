@@ -943,6 +943,7 @@ impl Control {
             if let Some(line) = t.reserve_line(&self.backend.experiments) {
                 crate::logfile::line(line);
             }
+            crate::logfile::line(t.stalls_line());
         }
     }
 
@@ -962,6 +963,7 @@ impl Control {
                 forecast: snap.forecast,
             };
             self.tally.add(step, snap.latency_ms(), glitches, reserve);
+            self.tally.add_stalls(&self.engine.take_stalls());
         } else {
             self.close_tally();
         }
@@ -1125,6 +1127,8 @@ impl Control {
                 text.push('\n');
                 text.push_str(&r);
             }
+            text.push('\n');
+            text.push_str(&self.tally.stalls_line());
             text
         });
         let advice = self.tally.advice(&self.backend.experiments);

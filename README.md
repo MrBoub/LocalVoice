@@ -62,6 +62,14 @@ Het artifact bevat twee bestanden uit dezelfde code:
 
 **Logbestand:** `%APPDATA%\LocalVoice\localvoice.log` (max 1 MB, daarna `localvoice.log.1`). Bevat start, gekozen apparaten, verbindingen, meldingen, elke tik/underrun/verlies met tijdstip, elke minuut de statistieken en na elk gesprek een samenvatting (`Gesprek: ...`). In het instellingenvenster: **Geavanceerd → Statistieken → Logmap openen** en **Statistieken kopiëren**.
 
+**Waar hapert het?** De samenvatting van het gesprek (log en Statistieken) telt op drie plekken wat meer dan 3 ms te laat kwam: de microfoon en de koptelefoon van deze pc, en de pakketten van de andere pc. Leg de regels van beide pc's naast elkaar:
+
+| Te laat | Oorzaak |
+|---|---|
+| pakketten hier **en** microfoon daar | de (draadloze) microfoon van de andere pc |
+| alleen pakketten hier | netwerk: kabel, switch, wifi |
+| koptelefoon hier | deze pc is te druk, of het geluidsapparaat |
+
 Instellingen en de koppeling staan in `%APPDATA%\LocalVoice\` (`config.toml`, `identity.key` versleuteld met DPAPI).
 
 ### Eerste keer koppelen

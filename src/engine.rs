@@ -43,6 +43,7 @@ use crate::protocol::{
     CONTROL_PLAIN_LEN, FRAME_SAMPLES, HEADER_LEN, MAX_CONTROL_LEN, PORT, SAMPLE_RATE,
 };
 use crate::roundtrip::StreamClock;
+use crate::stalls::{Counters, Place, Stalls, Ticker};
 
 /// Corner frequency of the "Bromfilter" (mic high-pass).
 const HIGH_PASS_HZ: f32 = 90.0;
@@ -224,6 +225,7 @@ struct Stats {
     concealed: AtomicU64,
     skipped: AtomicU64,
     late: AtomicU64,
+    stalls: Counters,
 }
 
 struct Shared {
@@ -720,6 +722,12 @@ impl Engine {
         }
     }
 
+    /// What came late since the previous call (one reader, like
+    /// [`Engine::take_meter`]).
+    pub fn take_stalls(&self) -> Stalls {
+        self.shared.stats.stalls.take()
+    }
+
     /// A LocalVoice with another protocol version was heard in the last
     /// 10 s: its version. Such a PC can never connect to this one.
     pub fn version_mismatch(&self) -> Option<u8> {
@@ -932,9 +940,11 @@ fn start_audio(
     let mut denoiser = (shared.experiments.lock().unwrap())
         .noise_expander
         .then(|| crate::denoise::Denoiser::new(SAMPLE_RATE));
+    let mut ticker = Ticker::default();
     let capture_cb = Box::new(move |mut mono: &[i16], period: u32| {
         let period = period.min(u16::MAX as u32) as u16;
         let now = sh.epoch.elapsed();
+        ticker.tick(now, samples(period as usize), Place::Mic, &sh.stats.stalls);
         // The last sample of this buffer was taken just now.
         clock.update(
             now.as_secs_f64(),
@@ -1049,8 +1059,16 @@ fn start_audio(
     let mut queue = RenderQueue::new();
     let mut clock = StreamClock::default();
     let mut counter = 0u64;
+    let mut ticker = Ticker::default();
     let render_cb = Box::new(move |out: &mut [i16], padding: u32, period: u32| {
         let render_period = period as usize;
+        let now = sh.epoch.elapsed();
+        ticker.tick(
+            now,
+            samples(render_period),
+            Place::Headset,
+            &sh.stats.stalls,
+        );
         // Exclusive mode: padding 0 and a buffer of exactly one period,
         // which the device starts playing one period from now.
         let exclusive = padding == 0 && out.len() == render_period;
@@ -1137,6 +1155,11 @@ fn start_audio(
         s.render = Some(ren_info);
     });
     Ok(AudioIo { stop, threads })
+}
+
+/// Time that `n` samples take.
+fn samples(n: usize) -> Duration {
+    Duration::from_micros(n as u64 * 1_000_000 / SAMPLE_RATE as u64)
 }
 
 /// Applies the volume to `out` and returns the level it had *before* that:
@@ -1318,6 +1341,7 @@ struct NetThread {
     replay: ReplayWindow,
     session_id: u64,
     peer_addr: Option<SocketAddr>,
+    ticker: Ticker,
 }
 
 fn fp_of(key: &PublicKey) -> Fingerprint {
@@ -1359,6 +1383,7 @@ impl NetThread {
             replay: ReplayWindow::new(),
             session_id: 0,
             peer_addr: None,
+            ticker: Ticker::default(),
         }
     }
 
@@ -1649,6 +1674,8 @@ impl NetThread {
         let st = &self.shared.stats;
         st.received.fetch_add(1, Ordering::Relaxed);
         st.remote_period.store(period as u32, Ordering::Relaxed);
+        let now = self.shared.epoch.elapsed();
+        (self.ticker).tick(now, samples(period as usize), Place::Packets, &st.stalls);
         if let Some(r) = self.ring.as_mut() {
             let _ = r.push(p);
         }
