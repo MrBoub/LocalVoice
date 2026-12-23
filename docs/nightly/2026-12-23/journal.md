@@ -115,3 +115,6 @@
 ### 08:57 B50 — Before and after, side by side → done
 - By default and with a mic that does not stutter **nothing got faster tonight**. The gains are in what happens around hiccups and restarts, and in the experiments. Goes into the report like that.
 - README: console pairing named the wrong exe; `stalls.rs` added.
+- The failed job on `b036d29`, started again: green. So of the first four runs with that code three passed at once and one at the second try.
+
+### 09:03 B51 — Test for the sending side of B47 → done

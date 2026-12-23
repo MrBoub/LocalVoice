@@ -1882,6 +1882,37 @@ mod tests {
             .collect()
     }
 
+    /// Restarting our sound jumps ahead in the sequence numbers, further than
+    /// the other PC's buffer reaches; see [`crate::jitter::RESTART_SKIP`].
+    #[test]
+    fn an_audio_restart_skips_sequence_numbers() {
+        use crate::audio::sim::{Signal, SimBackend, SimDevice};
+        struct Silence;
+        impl Signal for Silence {
+            fn generate(&mut self, _: u64, out: &mut [i16]) {
+                out.fill(0);
+            }
+        }
+        let dev = |n| SimDevice::new(n, 144, 0.0);
+        let be = SimBackend::new(dev("mic"), dev("out"), Box::new(Silence));
+        let cfg = EngineConfig {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            beacon_targets: vec![],
+            advertise_port: None,
+            paired_peer: None,
+            volume: 1.0,
+            sensitivity: 0.0,
+        };
+        let engine = Engine::start(cfg, Identity::generate().unwrap(), &be).unwrap();
+        let seq = || engine.shared.audio_seq.load(Ordering::Relaxed);
+        // Not connected: nothing is sent, so nothing else counts.
+        assert_eq!(seq(), 0, "the first start is no restart");
+        engine.restart_audio(&be).unwrap();
+        assert_eq!(seq(), crate::jitter::RESTART_SKIP);
+        assert!(seq() > crate::jitter::SLOTS as u64);
+        engine.stop();
+    }
+
     /// The capture thread's per-frame logic for a remote measurement: the
     /// gate state after the bypass equals the snapshot taken when it began.
     #[test]
