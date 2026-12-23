@@ -8,6 +8,10 @@ use crate::protocol::{Frame, FRAME_MS, FRAME_SAMPLES};
 
 /// Slots in the reorder window: 320 ms. Far more than any LAN needs.
 pub const SLOTS: usize = 320 / FRAME_MS as usize;
+/// A sender that restarts its sound skips this many sequence numbers. More
+/// than the window, so the receiver starts over instead of taking the
+/// silence and the uneven start for jitter (also older versions do).
+pub const RESTART_SKIP: u64 = 2 * SLOTS as u64;
 /// This many late packets in a row (100 ms) means the sender restarted its counter.
 const LATE_STREAK_RESET: u32 = 100 / FRAME_MS;
 

@@ -74,6 +74,11 @@ const HISTORY: usize = 4;
 /// can be much longer than the shortfall that caused it.
 const MAX_BUMP: usize = SAMPLE_RATE as usize / 200;
 
+/// Nothing to play for this long is no jitter but an interruption: the other
+/// PC restarts its sound, or the network was gone. 40 ms, twice the largest
+/// headroom: more reserve would not have helped.
+const INTERRUPTION: usize = 2 * MAX_HEADROOM as usize;
+
 /// Experiment `lean_reserve`: this many windows of the last 5 minutes may
 /// go beyond the reserve: about 2 filled holes a minute at most.
 const LEAN_RANK: usize = 10;
@@ -460,7 +465,11 @@ impl Playout {
         if remote_period > 0 {
             self.remote_period = remote_period;
         }
+        let resets = self.jb.stats.resets;
         self.jb.push(seq, frame);
+        if self.jb.stats.resets != resets {
+            self.start_over();
+        }
     }
 
     /// Tells the playout the local render device period, in samples.
@@ -517,6 +526,9 @@ impl Playout {
 
     /// Fills `out` completely. Call once per device event.
     pub fn render(&mut self, out: &mut [i16]) {
+        if self.empty_run >= INTERRUPTION {
+            self.start_over();
+        }
         if !self.primed {
             // Start once the buffer holds the target plus one sender burst
             // or this render request, whichever is larger: right after
@@ -553,6 +565,24 @@ impl Playout {
             self.frac += step;
         }
         self.observe(out.len());
+    }
+
+    /// After an [`INTERRUPTION`] or a jump in the sequence numbers: wait until there is enough to play again,
+    /// as at the very start, with the clock difference and the headroom of
+    /// before. No reserve can cover such a silence, so it does not count as
+    /// a reason for more: that used to add 10-20 ms of delay for an hour.
+    fn start_over(&mut self) {
+        self.primed = false;
+        self.gain = 0.0;
+        self.in_underrun = false;
+        self.empty_run = 0;
+        self.ran_dry = false;
+        self.windows = 0;
+        self.window_min = usize::MAX;
+        self.window_rendered = 0;
+        self.troughs = [usize::MAX; HISTORY];
+        (self.skip_pending, self.skip_wait, self.backlog) = (0, 0, false);
+        (self.stall_pending, self.stall_wait) = (0, 0);
     }
 
     fn fills_holes(&self) -> bool {
@@ -718,9 +748,6 @@ impl Playout {
 
     /// Experiment `stat_headroom`: see [`NeedTracker`].
     fn update_stat_headroom(&mut self, trough: usize) {
-        if !self.primed || self.windows < SETTLE_WINDOWS {
-            return;
-        }
         let need = self.headroom + JITTER_RESERVE as f64 - trough as f64;
         if need > 0.0 {
             self.need.record(need as usize);
@@ -781,18 +808,23 @@ impl Playout {
         self.window_excess = 0;
         self.trough_idx = (self.trough_idx + 1) % HISTORY;
         let low = self.troughs.iter().copied().min().unwrap_or(trough);
+        // Still nothing to play: how bad it is shows when sound comes back
+        // (or it becomes an interruption).
+        let settled = self.primed && self.windows >= SETTLE_WINDOWS && !self.in_underrun;
 
         if self.experiments.lean_reserve {
-            if self.primed && self.windows >= SETTLE_WINDOWS {
+            if settled {
                 let need = self.headroom + JITTER_RESERVE as f64 - trough as f64;
                 self.need.record(need.max(0.0) as usize);
                 self.need.close_window();
                 self.headroom = (self.need.beyond(LEAN_RANK) as f64).min(MAX_HEADROOM);
             }
         } else if self.experiments.stat_headroom {
-            self.update_stat_headroom(trough);
+            if settled {
+                self.update_stat_headroom(trough);
+            }
         } else {
-            if self.primed && self.windows >= SETTLE_WINDOWS {
+            if settled {
                 let need = self.headroom + JITTER_RESERVE as f64 - trough as f64;
                 let crossing = self.crossing_reserve();
                 self.forecast.record(need, crossing);
@@ -808,6 +840,7 @@ impl Playout {
         if self.primed
             && trough < JITTER_RESERVE
             && self.stall_pending == 0
+            && !self.in_underrun
             && !self.experiments.lean_reserve
         {
             // Dangerously close to empty (a dip the slow controller cannot
@@ -1436,6 +1469,59 @@ mod tests {
             println!("backlog {backlog_ms} ms, loud {loud}: normal again after {ms} ms");
             assert!(ms <= 1500, "{ms} ms");
             assert_eq!(p.stats.underruns, 0);
+        }
+    }
+
+    /// The other PC restarts its sound (changed setting, another headset):
+    /// nothing for a second or two. No reserve covers that, so it must not
+    /// raise the delay of the rest of the evening either.
+    #[test]
+    fn an_interruption_is_not_a_reason_for_more_delay() {
+        for (name, e) in [
+            ("default", Default::default()),
+            ("stat_headroom", exp(|e| e.stat_headroom = true)),
+            ("lean_reserve", exp(|e| e.lean_reserve = true)),
+        ] {
+            // `skip`: sequence numbers that never arrived: the sender restarted
+            // its sound, or the network lost them.
+            for (silence_ms, skip) in [
+                (21usize, crate::jitter::RESTART_SKIP),
+                (60, 0),
+                (800, 0),
+                (2500, 0),
+                (800, 800),
+            ] {
+                let mut p = Playout::new();
+                p.set_experiments(e);
+                p.set_render_period(144);
+                let f = [100i16; FRAME_SAMPLES];
+                let mut out = [0i16; 144];
+                // Average fill over `ms`, in ms.
+                let mut run = |p: &mut Playout, ms: usize, seq: Option<&mut u64>| {
+                    let (mut sum, mut seq) = (0, seq);
+                    for _ in 0..ms / 3 {
+                        for _ in 0..3 {
+                            if let Some(seq) = &mut seq {
+                                p.push(**seq, 144, &f);
+                                **seq += 1;
+                            }
+                        }
+                        p.render(&mut out);
+                        sum += p.fill();
+                    }
+                    sum as f32 / (ms / 3) as f32 / 48.0
+                };
+                let mut seq = 0u64;
+                run(&mut p, 60_000, Some(&mut seq));
+                let before = run(&mut p, 10_000, Some(&mut seq));
+                run(&mut p, silence_ms, None);
+                seq += skip;
+                run(&mut p, 5_000, Some(&mut seq));
+                let after = run(&mut p, 10_000, Some(&mut seq));
+                println!("{name}, {silence_ms} ms of nothing: buffer {before:.1} -> {after:.1} ms");
+                assert!(after < before + 1.0, "{after} ms");
+                assert!(p.stats.underruns <= 1, "{}", p.stats.underruns);
+            }
         }
     }
 

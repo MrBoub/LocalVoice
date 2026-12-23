@@ -593,6 +593,8 @@ impl Engine {
         let mut slot = self.audio.lock().unwrap();
         if let Some(old) = slot.take() {
             old.stop();
+            // Tells the other PC that this is no hiccup.
+            (self.shared.audio_seq).fetch_add(crate::jitter::RESTART_SKIP, Ordering::Relaxed);
         }
         // Spec: an audio restart aborts a round-trip measurement, on both
         // sides; the gate gets back what it had learned.

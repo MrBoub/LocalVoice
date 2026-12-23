@@ -97,3 +97,9 @@
 - **CPU with all sound experiments on** (real exe, Wine, one core): 15.6 → 18.4 %, all of it in the mic thread. Memory unchanged. No action.
 - **Gate in the first seconds:** her voice alone passes 5-15 % in the first 2 s, 0 % after that. When both talk 43 % of it passes, but then our own voice is there too. No change worth making; test removed.
 - **Counters:** in the lab the mic is "late" 32 times a second, because Wine delivers sound in chunks of 10 ms while it reports 3 ms. Real Windows numbers are unknown; the morning log will tell.
+
+### 08:14 B47 — A restart of the other PC's sound cost delay for the rest of the evening → fixed
+- Found by rereading tonight's own changes; the bug itself is older. Every changed setting, headset or experiment on one PC restarts its sound; the other PC took the silence for a hiccup and raised its reserve, which shrinks 1 ms per 5 min.
+- **Tries:** starting over after 100 ms of silence, then 40 ms: right in the model, not enough in the lab (the silence is shorter there, followed by an uneven start). So the sender now also skips 640 sequence numbers; the receiver already started over on such a jump, but kept the reserve logic running.
+- No change for hiccups up to 30 ms (16 model scenarios compared).
+- **Lab limit:** switching on exclusive mode ends the app under Wine (`RoOriginateErrorW` is missing there; it exists in Windows).
