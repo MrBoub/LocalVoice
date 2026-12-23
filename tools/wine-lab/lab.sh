@@ -95,7 +95,8 @@ talk)
   done ;;
 quiet) pkill -f lab-voice; pkill -x paplay; true ;;
 # Only the app: Wine itself stays up, so the next start takes 2 s, not 12.
-stop) pkill -f "$W/exe/LocalVoice"; sleep 0.5 ;;
+# (an app that restarted itself has a Windows path as its command line)
+stop) pkill -f "$W/exe/LocalVoice"; pkill -f "lab.exe.LocalVoice.exe --herstart"; sleep 0.5 ;;
 down)
   "$0" quiet; "$0" stop; for p in A B; do pc $p wineserver64 -k; done; pkill -f "Xvfb :1[12]"; pkill -f "$W/pulse.pa"
   for p in A B; do ip netns del pc$p; done ;;

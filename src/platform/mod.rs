@@ -9,6 +9,8 @@
 
 pub mod autostart;
 #[cfg(windows)]
+pub mod crash;
+#[cfg(windows)]
 pub mod device_notify;
 pub mod firewall;
 #[cfg(windows)]

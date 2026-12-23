@@ -14,6 +14,9 @@ De diagnosemodi hieronder het liefst met LocalVoiceCli.exe (gewone console-app):
   LocalVoice --model        Latency-model (gesimuleerde tijd, deterministisch)
   LocalVoice --version";
 
+/// Used by the app itself, see `platform::crash`.
+pub(crate) const RESTART_ARG: &str = "--herstart";
+
 pub fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     main_with(&args);
@@ -23,12 +26,13 @@ pub fn main() {
 pub fn main_with(args: &[String]) {
     let has = |f: &str| args.iter().any(|a| a == f);
     let mode = args.first().map(String::as_str).unwrap_or("");
-    if mode.starts_with("--") && mode != "--tray" {
+    if mode.starts_with("--") && mode != "--tray" && mode != RESTART_ARG {
         // GUI-subsystem exe started from a terminal: borrow its console.
         platform::attach_console();
     }
     match mode {
-        "" | "--tray" => platform::tray(),
+        "" | "--tray" => platform::tray(false),
+        RESTART_ARG => platform::tray(true),
         "--version" | "-V" => println!("LocalVoice {}", crate::VERSION),
         "--selftest" => selftest(has("--long")),
         "--model" => model(),
@@ -146,8 +150,9 @@ mod platform {
         std::process::exit(1);
     }
 
-    pub fn tray() {
-        if let Err(e) = crate::app::run() {
+    pub fn tray(after_crash: bool) {
+        if let Err(e) = crate::app::run(after_crash) {
+            crate::platform::crash::show_error("LocalVoice kan niet starten", &e);
             fail(e);
         }
     }
@@ -260,7 +265,7 @@ mod platform {
         std::process::exit(1);
     }
     pub fn attach_console() {}
-    pub fn tray() {
+    pub fn tray(_after_crash: bool) {
         unsupported()
     }
     pub fn loopback() {

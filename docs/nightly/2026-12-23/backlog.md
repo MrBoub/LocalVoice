@@ -18,8 +18,9 @@ Status: `ready` · `doing` · `done` · `parked` · `dropped`
 | B10 | done | 9 | ux | show that the other person is muted / has no sound | lab | lab |
 | B11 | done | 9 | roadmap | U6 record the hotkey by pressing it | lab | `recording_a_hotkey` + lab (Ctrl+Shift+F9) |
 | B12 | done | 8 | roadmap | U7 name of the Windows default device | lab | lab |
-| B13 | ready | 8 | instruments | automatic A/B test of the experiments, so the morning test takes one click | harness | |
+| B13 | done | 8 | instruments | automatic A/B test of the experiments, so the morning test takes one click | harness | lab: button → 4 steps → table; `tests/compare.rs`; 10 unit tests. Needs a gain larger than the spread between two identical runs |
 | B14 | ready | 7 | roadmap | U8 "Hoor jezelf" | harness | |
 | B15 | ready | 7 | field | noise during speech: zero-delay band expander as experiment (alternative to RNNoise's 10 ms) | SNR benchmark | |
-| B16 | ready | 7 | roadmap | I2 manifest, icon, version info | Windows CI build, lab | |
+| B16 | done | 7 | roadmap | I2 manifest, icon, version info | Windows CI build, lab | written by `build.rs` without a crate; `tests/exe_resources.rs` runs on Windows CI |
 | B17 | done | 6 | security | replayed session handshake can drop a live session | unit test | `tests/session_replay.rs` fails without the fix |
+| B18 | done | 16 | robustness | start failure or crash is invisible (no console) → message, log line, automatic restart | lab with a planted panic | found while the lab's port was taken; back on the air in 3 s |

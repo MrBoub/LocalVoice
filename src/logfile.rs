@@ -73,9 +73,29 @@ fn timestamp() -> String {
 
 /// Writes one line. Never panics; on errors the line is dropped.
 pub fn line(msg: impl AsRef<str>) {
-    let text = format!("{} {}\n", timestamp(), msg.as_ref());
-    let mut guard = SINK.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(sink) = guard.as_mut() else {
+    write(
+        &mut SINK.lock().unwrap_or_else(|e| e.into_inner()),
+        msg.as_ref(),
+    );
+}
+
+/// [`line`] for a crashing thread, which may itself hold the lock: gives up
+/// after a moment instead of waiting for ever.
+pub fn try_line(msg: &str) {
+    for _ in 0..10 {
+        match SINK.try_lock() {
+            Ok(mut g) => return write(&mut g, msg),
+            Err(std::sync::TryLockError::Poisoned(e)) => return write(&mut e.into_inner(), msg),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+    }
+}
+
+fn write(sink: &mut Option<Sink>, msg: &str) {
+    let text = format!("{} {msg}\n", timestamp());
+    let Some(sink) = sink.as_mut() else {
         if std::env::var_os("LOCALVOICE_DEBUG").is_some() {
             eprint!("{text}");
         }
@@ -116,6 +136,13 @@ mod tests {
         let path = dir.join("localvoice.log");
         init(&path).unwrap();
         line("hallo");
+        // Holding the lock ourselves: must not hang.
+        let held = SINK.lock().unwrap();
+        try_line("verloren");
+        drop(held);
+        try_line("gelukt");
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("gelukt") && !text.contains("verloren"));
         assert!(fs::read_to_string(&path).unwrap().contains("hallo"));
         let big = "x".repeat(2000);
         for _ in 0..600 {

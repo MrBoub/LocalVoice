@@ -240,11 +240,30 @@ pub struct UiSnapshot {
     pub round_trip: RoundTripView,
     /// The other PC is measuring and our mic is ungated: "Meting bezig".
     pub measuring_here: bool,
+    /// Measuring for the other PC's comparison: chirps instead of our voice.
+    pub helping: bool,
+    /// "Automatisch vergelijken" on this PC.
+    pub compare: CompareView,
+}
+
+/// State of "Automatisch vergelijken" ([`crate::compare`]).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub enum CompareView {
+    #[default]
+    Idle,
+    Running(crate::compare::Status),
+    Done(crate::compare::Outcome),
+    /// Dutch reason.
+    Failed(String),
 }
 
 /// Dutch text shown on the measured PC while its gate is open.
 pub const MEASURING_HERE: &str =
     "Meting bezig: de andere pc meet de rondetijd (microfoon max. 10 s open)";
+
+/// Dutch text on the PC that sends the chirps for the other's comparison.
+pub const HELPING: &str =
+    "De andere pc vergelijkt instellingen: in plaats van jouw stem hoort de ander even piepjes.";
 
 /// State of a round-trip measurement started on this PC.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -338,6 +357,8 @@ impl Default for UiSnapshot {
             remote: None,
             round_trip: RoundTripView::Idle,
             measuring_here: false,
+            helping: false,
+            compare: CompareView::Idle,
         }
     }
 }
@@ -411,6 +432,9 @@ pub enum UiCommand {
     SetExperiments(crate::experiments::Experiments),
     /// "Rondetijd meten": measure the round trip via the other PC.
     MeasureRoundTrip,
+    /// Start / stop "Automatisch vergelijken".
+    StartCompare,
+    StopCompare,
     /// "Bromfilter" (mic high-pass) on/off.
     SetHighPass(bool),
     /// The "Andere pc" section is visible: keep its level meter coming.
@@ -841,6 +865,8 @@ impl MockSim {
             | UiCommand::Remote(_)
             | UiCommand::SetExperiments(_)
             | UiCommand::MeasureRoundTrip
+            | UiCommand::StartCompare
+            | UiCommand::StopCompare
             | UiCommand::SetHighPass(_)
             | UiCommand::WatchRemoteLevels => {}
         }

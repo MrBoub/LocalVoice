@@ -5,9 +5,9 @@ use super::hotkey::key_down;
 use super::Shell;
 use crate::config::{Hotkey, HotkeyRecorder, Recorded, SENSITIVITY_DB_SPAN, VOLUME_MAX};
 use crate::ui_model::{
-    circle_rgba, device_text, status_line, tray_colour, AudioDevice, EngineStatus, PairingState,
-    RoundTripView, TrayColour, UiCommand, DEFAULT_DEVICE, LATENCY_LABEL, LATENCY_NOTE,
-    MEASURING_HERE,
+    circle_rgba, device_text, status_line, tray_colour, AudioDevice, CompareView, EngineStatus,
+    PairingState, RoundTripView, TrayColour, UiCommand, DEFAULT_DEVICE, HELPING, LATENCY_LABEL,
+    LATENCY_NOTE, MEASURING_HERE,
 };
 use eframe::egui::{self, Color32, RichText};
 use std::cell::RefCell;
@@ -167,6 +167,9 @@ fn draw(sh: &mut Shell, ui: &mut egui::Ui) {
     }
     if sh.snapshot.measuring_here {
         ui.label(MEASURING_HERE);
+    }
+    if sh.snapshot.helping {
+        ui.label(HELPING);
     }
     if let Some(e) = sh.hotkey_error() {
         ui.colored_label(
@@ -343,6 +346,9 @@ fn advanced_page(sh: &mut Shell, ui: &mut egui::Ui) {
         }
         ui.add(egui::Label::new(RichText::new(LOW_LATENCY_WARNING).weak()).wrap());
     });
+
+    ui.add_space(8.0);
+    compare_group(sh, ui);
 
     ui.add_space(8.0);
     experiments_section(sh, ui);
@@ -623,6 +629,108 @@ fn remote_page(sh: &mut Shell, ui: &mut egui::Ui, remote: &crate::ui_model::Remo
     });
 }
 
+/// "Automatisch vergelijken": one button instead of the 30-minute protocol.
+fn compare_group(sh: &mut Shell, ui: &mut egui::Ui) {
+    ui.group(|ui| {
+        ui.set_width(ui.available_width());
+        ui.strong("Automatisch vergelijken");
+        let view = sh.snapshot.compare.clone();
+        if let CompareView::Running(s) = &view {
+            ui.label("Houd de microfoon van deze headset stil tegen de oorschelp.");
+            ui.label(format!(
+                "Stap {} van {}: {} ({})",
+                s.step,
+                s.steps,
+                s.label,
+                if s.measuring {
+                    "meten, je hoort piepjes"
+                } else {
+                    "even laten inregelen"
+                }
+            ));
+            ui.horizontal(|ui| {
+                if ui.button("Stoppen").clicked() {
+                    sh.send(UiCommand::StopCompare);
+                }
+                ui.weak(format!("nog ongeveer {} s", s.seconds_left));
+            });
+            return;
+        }
+        ui.label(
+            "Probeert de experimenten die op deze pc vertraging kunnen schelen zelf na elkaar \
+             en meet telkens de echte vertraging. Houd intussen (2 à 3 minuten) de \
+             microfoon van deze headset tegen de eigen oorschelp.",
+        );
+        let connected = sh.snapshot.remote.is_some();
+        if ui
+            .add_enabled(connected, egui::Button::new("Vergelijken starten"))
+            .on_disabled_hover_text("Kan alleen als de andere pc verbonden is.")
+            .clicked()
+        {
+            sh.send(UiCommand::StartCompare);
+        }
+        match &view {
+            CompareView::Failed(why) => {
+                ui.colored_label(WARN, format!("Vergelijken gestopt: {why}"));
+            }
+            CompareView::Done(o) => compare_result(sh, ui, o),
+            CompareView::Idle | CompareView::Running(_) => {}
+        }
+    });
+}
+
+fn compare_result(sh: &mut Shell, ui: &mut egui::Ui, o: &crate::compare::Outcome) {
+    egui::Grid::new("compare-grid")
+        .num_columns(3)
+        .striped(true)
+        .show(ui, |ui| {
+            // The grid would otherwise squeeze its columns to a few letters.
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+            for (i, r) in o.rows.iter().enumerate() {
+                let label = RichText::new(r.variant.label);
+                ui.label(if o.best == Some(i) {
+                    label.strong()
+                } else {
+                    label
+                });
+                match (r.ms, o.change_ms(r)) {
+                    (Some(ms), Some(d)) => {
+                        ui.monospace(format!("{ms:.1} ms ({d:+.1})"));
+                    }
+                    _ => {
+                        ui.weak("niet gelukt");
+                    }
+                }
+                ui.label(match r.glitches {
+                    0 => String::new(),
+                    1 => "1 hapering".into(),
+                    n => format!("{n} haperingen"),
+                });
+                ui.end_row();
+            }
+        });
+    ui.label(o.conclusion());
+    let Some(best) = o.best else { return };
+    // Only the switches that were compared; the others stay as they are.
+    let v = o.rows[best].variant.experiments;
+    let wanted = crate::experiments::Experiments {
+        nova_shared_late_write: v.nova_shared_late_write,
+        lattice_reserve: v.lattice_reserve,
+        nova_shared_raw: v.nova_shared_raw,
+        ..sh.config.experiments
+    };
+    let is_on = wanted == sh.config.experiments;
+    let text = if is_on {
+        "Staat aan"
+    } else {
+        "Snelste instelling aanzetten"
+    };
+    if ui.add_enabled(!is_on, egui::Button::new(text)).clicked() {
+        sh.edit_config(|c| c.experiments = wanted);
+        sh.send(UiCommand::SetExperiments(wanted));
+    }
+}
+
 /// "Rondetijd meten" (spec-nightly.md): button, instruction, progress, result.
 fn round_trip_group(sh: &mut Shell, ui: &mut egui::Ui, allowed: bool) {
     ui.group(|ui| {
@@ -735,6 +843,10 @@ fn stats_text(sh: &Shell) -> String {
             r.state.version.as_str()
         };
         out.push_str(&format!("Versie andere pc: {v}\n"));
+    }
+    if let CompareView::Done(o) = &sh.snapshot.compare {
+        out.push_str(&o.report());
+        out.push('\n');
     }
     if let RoundTripView::Done { report, .. } = &sh.snapshot.round_trip {
         out.push_str(report);

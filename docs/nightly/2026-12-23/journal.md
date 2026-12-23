@@ -24,3 +24,9 @@
 ### 02:15 B6, B11, B12 — Window in three pages, press-to-record hotkey, device names → done
 - Change: Basis / Andere pc / Geavanceerd, mute button, autostart box, neutral messages no longer orange, name behind "Windows-standaard" (also of the other PC).
 - Evidence: unit tests for the recorder and the texts; lab screenshots; recorded Ctrl+Shift+F9 by pressing it.
+
+### 02:36 B13, B16, B18 — Automatic comparison, icon + manifest, visible crashes → done
+- Change: "Automatisch vergelijken" tries the promising experiments on this PC while the other PC measures the round trip each time; icon, version info and DPI manifest; a crash is logged and the app restarts itself.
+- Evidence: lab run of the button from start to table; `tests/compare.rs`; planted panic in the lab: reconnected after 3 s, second crash shortly after gives a message instead of a loop.
+- Lesson: in the simulation two identical runs differed by 8 ms (one dropout right after a restart makes the buffer larger for minutes). The first version of the button called a winner anyway; now a gain must exceed that difference.
+- Decision: experiments are never switched on by the comparison itself, only by a click afterwards.

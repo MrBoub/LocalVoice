@@ -767,6 +767,21 @@ pub struct AcousticLoop {
     rng: Lcg,
 }
 
+impl AcousticLoop {
+    /// The headset of `be` held against its own microphone while `on`.
+    pub fn new(be: &SimBackend, on: Arc<AtomicBool>, delay_s: f64, gain: f64) -> Self {
+        AcousticLoop {
+            inner: GatedSine::default(),
+            on,
+            recording: be.recording.clone(),
+            capture_start: be.capture_start.clone(),
+            delay_s,
+            gain,
+            rng: Lcg(11),
+        }
+    }
+}
+
 impl Signal for AcousticLoop {
     fn generate(&mut self, start: u64, out: &mut [i16]) {
         if !self.on.load(Ordering::Relaxed) {
@@ -928,12 +943,12 @@ pub fn run_round_trip(s: &RoundTripScenario) -> Result<RoundTripReport, String> 
     let loop_on = Arc::new(AtomicBool::new(false));
     be_b.set_signal(Box::new(AcousticLoop {
         inner: sig_b,
-        on: loop_on.clone(),
-        recording: be_b.recording.clone(),
-        capture_start: be_b.capture_start.clone(),
-        delay_s: s.acoustic_ms / 1000.0,
-        gain: s.acoustic_gain,
-        rng: Lcg(11),
+        ..AcousticLoop::new(
+            &be_b,
+            loop_on.clone(),
+            s.acoustic_ms / 1000.0,
+            s.acoustic_gain,
+        )
     }));
     let id_a = Identity::generate().map_err(|e| e.to_string())?;
     let id_b = Identity::generate().map_err(|e| e.to_string())?;

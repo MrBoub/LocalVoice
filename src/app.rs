@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 use crate::audio::backend::{DeviceEntry, WasapiBackend};
 use crate::audio::wasapi::ComGuard;
 use crate::audio::wasapi::Direction;
+use crate::compare::{self, Comparison, Helper};
 use crate::config::{self, encode_hex32, PairedPeer};
 use crate::crypto::{fingerprint, DpapiKeyStore, Identity};
 use crate::engine::{Engine, EngineConfig, EngineState, Meter, PairingUi};
@@ -29,12 +30,12 @@ use crate::platform::device_notify::{DeviceEvent, DeviceWatcher};
 use crate::platform::instance::{notify_existing, SingleInstance};
 use crate::platform::net::beacon_targets;
 use crate::platform::power::{SystemEvent, SystemWatcher};
-use crate::platform::{autostart, firewall};
+use crate::platform::{autostart, crash, firewall};
 use crate::protocol::{Fingerprint, PROTOCOL_VERSION};
 use crate::remote::{self, RemoteDevices, RemoteLevels, RemoteMsg, RemoteState, RemoteStats};
 use crate::ui_model::{
-    engine_link, AudioDevice, EngineEvent, EngineSide, EngineStats, PairingPrompt, PairingState,
-    RemoteView, RoundTripView, UiCommand, UiSnapshot,
+    engine_link, AudioDevice, CompareView, EngineEvent, EngineSide, EngineStats, PairingPrompt,
+    PairingState, RemoteView, RoundTripView, UiCommand, UiSnapshot,
 };
 
 /// Wait this long after the last power/IP event before reconnecting.
@@ -58,9 +59,41 @@ fn open_name(info: &Option<crate::audio::backend::StreamInfo>) -> &str {
     info.as_ref().map_or("", |i| i.name.as_str())
 }
 
+/// An instance that is just closing (update, quick restart) still holds the
+/// port for a moment.
+fn wait_for_port(addr: std::net::SocketAddr) -> Result<(), String> {
+    let mut tries = 0;
+    loop {
+        match std::net::UdpSocket::bind(addr) {
+            Ok(_) => return Ok(()),
+            Err(_) if tries < 50 => {
+                tries += 1;
+                thread::sleep(Duration::from_millis(100));
+            }
+            Err(e) => {
+                return Err(format!(
+                    "UDP-poort {} is niet vrij ({e}). Waarschijnlijk gebruikt een ander \
+                     programma die poort, of draait LocalVoice al onder een andere \
+                     Windows-gebruiker. Sluit dat, of start de pc opnieuw op.",
+                    addr.port()
+                ))
+            }
+        }
+    }
+}
+
 /// Entry point for the tray app. Returns when the user chooses "Afsluiten".
-pub fn run() -> Result<(), String> {
-    let instance = match SingleInstance::acquire() {
+/// `after_crash`: started by a crashed instance that is still closing.
+pub fn run(after_crash: bool) -> Result<(), String> {
+    let mut instance = SingleInstance::acquire();
+    for _ in 0..50 {
+        if instance.is_ok() || !after_crash {
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+        instance = SingleInstance::acquire();
+    }
+    let instance = match instance {
         Ok(i) => i,
         Err(_) => {
             // Already running: bring that one to the front and leave.
@@ -68,6 +101,12 @@ pub fn run() -> Result<(), String> {
             return Ok(());
         }
     };
+
+    let _ = crate::logfile::init(&config::default_dir().join("localvoice.log"));
+    crash::install();
+    if after_crash {
+        crate::logfile::line("Opnieuw gestart na een crash");
+    }
 
     let config_path = config::default_path();
     let cfg = config::load(&config_path);
@@ -91,7 +130,6 @@ pub fn run() -> Result<(), String> {
         sensitivity: cfg.sensitivity,
         ..EngineConfig::app(paired)
     };
-    let _ = crate::logfile::init(&config::default_dir().join("localvoice.log"));
     crate::logfile::line(format!(
         "LocalVoice {} gestart (lage latency: {}, gekoppeld: {})",
         crate::VERSION,
@@ -103,6 +141,7 @@ pub fn run() -> Result<(), String> {
         Ok(msg) => crate::logfile::line(msg),
         Err(e) => crate::logfile::line(e),
     }
+    wait_for_port(engine_cfg.bind)?;
     let engine = Engine::start_with(engine_cfg, identity, &backend, cfg.experiments)?;
     engine.set_high_pass(cfg.high_pass);
     engine.set_beacon_targets(beacon_targets());
@@ -212,6 +251,9 @@ struct Control {
     devices_sent_at: Option<Instant>,
     /// "Rondetijd meten" started here, while it runs.
     initiator: Option<measure::Initiator>,
+    /// "Automatisch vergelijken" started here / measuring for the other PC.
+    comparison: Option<Comparison>,
+    helper: Option<Helper>,
     measure_id: u32,
     /// Last state shown, to log "Meting bezig" on/off once.
     measuring_here: bool,
@@ -265,6 +307,8 @@ impl Control {
             last_state_sent: Instant::now(),
             devices_sent_at: None,
             initiator: None,
+            comparison: None,
+            helper: None,
             measure_id: 0,
             measuring_here: false,
             meter: Meter::default(),
@@ -355,9 +399,11 @@ impl Control {
             self.publish();
             self.remote_tick();
             self.measure_tick();
+            self.compare_tick();
             thread::sleep(Duration::from_millis(100));
         }
-        if let Some(mut init) = self.initiator.take() {
+        let helping = self.helper.take().map(|h| h.initiator);
+        for mut init in self.initiator.take().into_iter().chain(helping) {
             init.cancel(&self.engine);
         }
         self.engine.stop();
@@ -427,10 +473,12 @@ impl Control {
                 continue;
             };
             // Round-trip measurement (both roles).
+            // Our own comparison asked for it: that is permission enough.
+            let helping = self.helper.as_mut().map(|h| &mut h.initiator);
             if measure::dispatch(
                 &self.engine,
-                self.local.allow_remote,
-                self.initiator.as_mut(),
+                self.local.allow_remote || self.comparison.is_some(),
+                helping.or(self.initiator.as_mut()),
                 &msg,
             ) {
                 continue;
@@ -465,6 +513,30 @@ impl Control {
                     self.levels_wanted_until = Some(Instant::now() + remote::WATCH_LEVELS_FOR)
                 }
                 RemoteMsg::Levels { levels } => self.remote_levels = Some((levels, Instant::now())),
+                RemoteMsg::MeasureAsk { id } => {
+                    let free = !self.measuring();
+                    self.helper = Helper::start(&self.engine, self.local.allow_remote && free, id)
+                        .or(self.helper.take());
+                }
+                RemoteMsg::MeasureResult {
+                    id,
+                    ms,
+                    spread_ms,
+                    reliable,
+                    declined,
+                } => {
+                    if let Some(c) = &mut self.comparison {
+                        c.on_result(
+                            id,
+                            compare::Measured {
+                                ms: ms.map(f64::from),
+                                spread_ms: f64::from(spread_ms),
+                                reliable,
+                                declined,
+                            },
+                        );
+                    }
+                }
                 RemoteMsg::MeasureStart { .. }
                 | RemoteMsg::MeasureReply { .. }
                 | RemoteMsg::MeasureStop { .. } => {}
@@ -553,9 +625,108 @@ impl Control {
         self.side.update(|s| s.remote = view);
     }
 
+    /// Some measurement started here or done for the other PC is running.
+    fn measuring(&self) -> bool {
+        self.initiator.is_some() || self.comparison.is_some() || self.helper.is_some()
+    }
+
+    fn apply_experiments(&mut self, e: crate::experiments::Experiments) {
+        crate::logfile::line(format!("Experimenten: {}", e.summary()));
+        self.engine.set_experiments(e);
+        self.backend.experiments = e;
+        self.restart_audio();
+    }
+
+    /// "Automatisch vergelijken" pressed.
+    fn start_comparison(&mut self) {
+        if self.measuring() {
+            return;
+        }
+        let st = self.engine.state();
+        let fail = |why: &str| CompareView::Failed(why.into());
+        let view = match (&st.render, &self.remote) {
+            _ if st.link != LinkStatus::Connected => fail("niet verbonden"),
+            (None, _) => fail("geen koptelefoon geopend"),
+            (_, Some(r)) if !r.state.allow_remote => fail(measure::DECLINED),
+            (Some(out), _) => {
+                let remote_ms = self.engine.snapshot().remote_period_ms;
+                let setup = compare::Setup {
+                    render_exclusive: out.low_latency && out.period_frames == out.buffer_frames,
+                    render_period: out.period_frames as usize,
+                    remote_period: (remote_ms * 48.0).round() as usize,
+                };
+                let now = Instant::now();
+                self.measure_id = self.measure_id.wrapping_add(100);
+                self.comparison = Comparison::new(
+                    self.backend.experiments,
+                    &setup,
+                    compare::SETTLE,
+                    self.measure_id,
+                );
+                match &self.comparison {
+                    Some(c) => {
+                        crate::logfile::line(format!("Automatisch vergelijken: start ({setup:?})"));
+                        CompareView::Running(c.status(now))
+                    }
+                    None => fail("op deze pc valt er met de experimenten niets te winnen"),
+                }
+            }
+        };
+        self.side.update(|s| s.compare = view);
+    }
+
+    /// Ends a running comparison and puts the user's experiments back.
+    fn stop_comparison(&mut self, view: CompareView) {
+        if let Some(c) = self.comparison.take() {
+            self.apply_experiments(c.original);
+            self.side.update(|s| s.compare = view);
+        }
+    }
+
+    fn compare_tick(&mut self) {
+        if let Some(h) = &mut self.helper {
+            if !h.poll(&self.engine) {
+                self.helper = None;
+            }
+        }
+        let Some(c) = &mut self.comparison else {
+            return;
+        };
+        let snap = self.engine.snapshot();
+        let health = compare::Health {
+            connected: self.engine.state().link == LinkStatus::Connected,
+            glitches: snap.underruns + snap.concealed,
+            delays_ms: [
+                snap.latency_ms(),
+                self.remote
+                    .as_ref()
+                    .map_or(0.0, |r| r.state.stats.latency_ms),
+            ],
+        };
+        let now = Instant::now();
+        match c.poll(now, health) {
+            compare::Action::Nothing => {}
+            compare::Action::Apply(e) => self.apply_experiments(e),
+            compare::Action::Ask(id) => compare::send_ask(&self.engine, id),
+            compare::Action::Finished(o) => {
+                crate::logfile::line(o.report());
+                return self.stop_comparison(CompareView::Done(o));
+            }
+            compare::Action::Failed(why) => {
+                crate::logfile::line(format!("Automatisch vergelijken gestopt: {why}"));
+                return self.stop_comparison(CompareView::Failed(why));
+            }
+        }
+        if let Some(c) = &self.comparison {
+            let status = c.status(now);
+            self.side
+                .update(|s| s.compare = CompareView::Running(status));
+        }
+    }
+
     /// "Rondetijd meten" pressed in the window.
     fn start_measurement(&mut self) {
-        if self.initiator.is_some() {
+        if self.measuring() {
             return;
         }
         let fail = |why: &str| RoundTripView::Failed(why.to_string());
@@ -640,6 +811,15 @@ impl Control {
     }
 
     fn on_command(&mut self, cmd: UiCommand) {
+        if matches!(
+            cmd,
+            UiCommand::SetExperiments(_)
+                | UiCommand::SetDevices { .. }
+                | UiCommand::SetLowLatency(_)
+        ) {
+            // Would change what is being compared.
+            self.stop_comparison(CompareView::Failed("instellingen gewijzigd".into()));
+        }
         match cmd {
             UiCommand::ToggleMute => {
                 self.engine.toggle_mute();
@@ -707,13 +887,10 @@ impl Control {
                     crate::logfile::line("Rondetijdmeting gestopt: wijzigen op afstand uitgezet");
                 }
             }
-            UiCommand::SetExperiments(e) => {
-                crate::logfile::line(format!("Experimenten: {}", e.summary()));
-                self.engine.set_experiments(e);
-                self.backend.experiments = e;
-                self.restart_audio();
-            }
+            UiCommand::SetExperiments(e) => self.apply_experiments(e),
             UiCommand::MeasureRoundTrip => self.start_measurement(),
+            UiCommand::StartCompare => self.start_comparison(),
+            UiCommand::StopCompare => self.stop_comparison(CompareView::Idle),
             UiCommand::SetHighPass(on) => {
                 crate::logfile::line(format!("Bromfilter: {}", if on { "aan" } else { "uit" }));
                 self.local.high_pass = on;
@@ -897,6 +1074,7 @@ impl Control {
                 .is_some_and(|i| i.low_latency && i.period_frames == i.buffer_frames),
             ..EngineStats::default()
         };
+        let helping = self.helper.is_some();
         self.side.update(|s| {
             s.mic_name = open_name(&st.capture).into();
             s.out_name = open_name(&st.render).into();
@@ -906,6 +1084,7 @@ impl Control {
             s.pairing = pairing;
             s.firewall_suspected = st.firewall_hint;
             s.measuring_here = measuring_here;
+            s.helping = helping;
         });
     }
 }

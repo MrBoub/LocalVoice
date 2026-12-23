@@ -168,6 +168,23 @@ pub enum RemoteMsg {
     MeasureStop {
         id: u32,
     },
+    /// "Automatisch vergelijken" ([`crate::compare`]): please measure the
+    /// round trip through *my* headset and send me the result.
+    MeasureAsk {
+        id: u32,
+    },
+    MeasureResult {
+        id: u32,
+        /// Median; absent = no chirp found.
+        #[serde(default)]
+        ms: Option<f32>,
+        #[serde(default)]
+        spread_ms: f32,
+        #[serde(default)]
+        reliable: bool,
+        #[serde(default)]
+        declined: bool,
+    },
     /// "Send me your level meter for the next [`WATCH_LEVELS_FOR`]": the
     /// sender shows the "Andere pc" section. Repeated about every second.
     WatchLevels,
@@ -244,6 +261,10 @@ pub fn decode(body: &[u8]) -> Option<RemoteMsg> {
     }
     if let RemoteMsg::MeasureStart { duration_ms, .. } = &mut msg {
         *duration_ms = (*duration_ms).min(MAX_MEASURE_MS);
+    }
+    if let RemoteMsg::MeasureResult { ms, spread_ms, .. } = &mut msg {
+        *ms = ms.filter(|v| v.is_finite() && (0.0..2000.0).contains(v));
+        *spread_ms = finite(*spread_ms, 0.0).clamp(0.0, 2000.0);
     }
     if let RemoteMsg::Levels { levels } = &mut msg {
         for v in [
@@ -332,6 +353,16 @@ mod tests {
             accepted: false,
         });
         roundtrip(RemoteMsg::MeasureStop { id: 7 });
+        roundtrip(RemoteMsg::MeasureAsk { id: 8 });
+        for ms in [Some(84.25), None] {
+            roundtrip(RemoteMsg::MeasureResult {
+                id: 8,
+                ms,
+                spread_ms: 0.5,
+                reliable: ms.is_some(),
+                declined: ms.is_none(),
+            });
+        }
         roundtrip(RemoteMsg::Set {
             change: RemoteSet::HighPass { on: true },
         });

@@ -35,8 +35,8 @@ use super::nova::{
 };
 use super::wasapi::{
     activate_exclusive_client, candidate_format, device_id, enumerator, float_format, flow,
-    friendly_name, native_format, parse_format, set_game_chat, Direction, Endpoint, EndpointInfo,
-    EventHandle, ShareMode, INTERNAL_RATE,
+    friendly_name, native_format, parse_format, prop_text, set_game_chat, Direction, Endpoint,
+    EndpointInfo, EventHandle, ShareMode, INTERNAL_RATE,
 };
 
 /// `PKEY_Devices_AudioDevice_RawProcessingSupported` (mmdeviceapi.h); the
@@ -176,7 +176,7 @@ unsafe fn describe_wfx(ptr: *const WAVEFORMATEX) -> String {
 unsafe fn prop_string(device: &IMMDevice, key: &PROPERTYKEY) -> Option<String> {
     let store = device.OpenPropertyStore(STGM_READ).ok()?;
     let value = store.GetValue(key).ok()?;
-    let s = value.to_string();
+    let s = prop_text(&value);
     (!s.is_empty()).then_some(s)
 }
 

@@ -38,6 +38,7 @@ use windows::Win32::Foundation::{CloseHandle, E_INVALIDARG, HANDLE, S_OK, WAIT_O
 use windows::Win32::Media::Audio::*;
 use windows::Win32::Media::KernelStreaming::{KSDATAFORMAT_SUBTYPE_PCM, WAVE_FORMAT_EXTENSIBLE};
 use windows::Win32::Media::Multimedia::{KSDATAFORMAT_SUBTYPE_IEEE_FLOAT, WAVE_FORMAT_IEEE_FLOAT};
+use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
     COINIT_MULTITHREADED, STGM_READ,
@@ -46,7 +47,7 @@ use windows::Win32::System::Threading::{
     AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW, CreateEventW,
     WaitForSingleObject,
 };
-use windows::Win32::System::Variant::{VT_BLOB, VT_LPWSTR};
+use windows::Win32::System::Variant::{VT_BLOB, VT_BOOL, VT_EMPTY, VT_LPWSTR};
 
 pub use super::backend::DeviceEntry;
 use super::convert::{DeviceFormat, SampleFormat};
@@ -310,17 +311,28 @@ pub(super) fn resolve_device(dir: Direction, device_id: Option<&str>) -> Result<
     }
 }
 
+/// Text of a device property. Strings and booleans are read directly:
+/// `to_string` goes through PropVariantToBSTR, which Wine lacks (calling it
+/// there ends the process, and the test lab runs on Wine).
+pub(super) unsafe fn prop_text(value: &PROPVARIANT) -> String {
+    let raw = &value.Anonymous.Anonymous;
+    if raw.vt == VT_LPWSTR && !raw.Anonymous.pwszVal.is_null() {
+        return raw.Anonymous.pwszVal.to_string().unwrap_or_default();
+    }
+    if raw.vt == VT_BOOL {
+        return raw.Anonymous.boolVal.as_bool().to_string();
+    }
+    if raw.vt == VT_EMPTY {
+        return String::new();
+    }
+    value.to_string()
+}
+
 pub(super) fn friendly_name(device: &IMMDevice) -> Result<String> {
     unsafe {
         let store = device.OpenPropertyStore(STGM_READ)?;
         let value = store.GetValue(&PKEY_Device_FriendlyName)?;
-        // Always a VT_LPWSTR: read it directly. (`to_string` goes through
-        // PropVariantToBSTR, which Wine lacks; the test lab runs there.)
-        let raw = &value.Anonymous.Anonymous;
-        if raw.vt == VT_LPWSTR && !raw.Anonymous.pwszVal.is_null() {
-            return Ok(raw.Anonymous.pwszVal.to_string().unwrap_or_default());
-        }
-        Ok(value.to_string())
+        Ok(prop_text(&value))
     }
 }
 
