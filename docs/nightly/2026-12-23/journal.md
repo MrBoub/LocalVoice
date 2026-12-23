@@ -106,3 +106,8 @@
 
 ### 08:27 B48 — Console mode behaves like the app → done
 - Since tonight the engine keeps running without a sound device, so the console no longer stopped with an error there: it now says so and keeps trying.
+
+### 08:41 B49 — CI red on `b036d29` (push run), green on the same commit (PR run)
+- `compares_on_the_users_kind_of_pcs`: two of three measurements were "not reliable" on the Windows runner, with 3 hiccups in the third. Same commit, second run: passed. Locally 5 of 5, also with the processor fully busy. Treated as a busy runner, **not proven**; test unchanged, failed job started again.
+- Looking into it showed that B47 mattered here too: each step of the comparison restarts the sound, so the old version added delay with every step and could favour the wrong setting. The control measurement drifted up to 12 ms, now at most 2.2 ms. The spread within one measurement became a little larger (0.8 → 1.2 ms on average, limit 8).
+- Heavily overloaded (14 busy loops on 4 cores), 4 runs each: both versions pass 4 of 4. Difference between first and last: old 16.6 / 15.4 / 12.8 / 5.4 ms, new 4.6 / 5.4 / 6.9 / 2.5 ms. CI on the next commit (`bb789e1`): both runs green.
