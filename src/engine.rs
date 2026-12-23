@@ -108,6 +108,9 @@ pub struct EngineState {
     pub render: Option<StreamInfo>,
     /// Latest problem the user should know about (device, firewall, ...).
     pub notice: Option<String>,
+    /// Why there is no sound right now (a device could not be opened), until
+    /// an [`Engine::restart_audio`] succeeds. Technical text.
+    pub audio_error: Option<String>,
 }
 
 /// Fast-changing statistics for the statistics panel / CLI.
@@ -463,6 +466,10 @@ fn ms(samples: u32) -> f32 {
 }
 
 impl Engine {
+    /// Starts the engine. Fails only if the network side cannot start; a
+    /// sound device that does not open is reported in
+    /// [`EngineState::audio_error`] and can be retried with
+    /// [`Engine::restart_audio`].
     pub fn start(
         cfg: EngineConfig,
         identity: Identity,
@@ -520,6 +527,7 @@ impl Engine {
                 capture: None,
                 render: None,
                 notice: None,
+                audio_error: None,
             }),
             stats: Stats::default(),
             control_in: Mutex::new(std::collections::VecDeque::new()),
@@ -561,7 +569,12 @@ impl Engine {
             local_addr,
             fingerprint: me,
         };
-        engine.restart_audio(backend)?;
+        // No sound device (yet), e.g. right after logging in: keep running.
+        // `audio_alive` is false, so the caller retries, and the state says
+        // what is wrong.
+        if let Err(e) = engine.restart_audio(backend) {
+            crate::logfile::line(format!("Audio openen mislukt: {e}"));
+        }
         Ok(engine)
     }
 
@@ -581,8 +594,10 @@ impl Engine {
         self.end_remote_measure();
         let (producer, consumer) = rtrb::RingBuffer::<RxPacket>::new(256);
         let _ = self.cmd.send(Cmd::NewRing(producer));
-        let io = start_audio(&self.shared, &self.socket, backend, consumer)?;
-        *slot = Some(io);
+        let started = start_audio(&self.shared, &self.socket, backend, consumer);
+        let error = started.as_ref().err().cloned();
+        self.shared.with_state(|s| s.audio_error = error);
+        *slot = Some(started?);
         Ok(())
     }
 

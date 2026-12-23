@@ -46,7 +46,7 @@ use windows::Win32::System::Threading::{
     AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW, CreateEventW,
     WaitForSingleObject,
 };
-use windows::Win32::System::Variant::VT_BLOB;
+use windows::Win32::System::Variant::{VT_BLOB, VT_LPWSTR};
 
 pub use super::backend::DeviceEntry;
 use super::convert::{DeviceFormat, SampleFormat};
@@ -314,6 +314,12 @@ pub(super) fn friendly_name(device: &IMMDevice) -> Result<String> {
     unsafe {
         let store = device.OpenPropertyStore(STGM_READ)?;
         let value = store.GetValue(&PKEY_Device_FriendlyName)?;
+        // Always a VT_LPWSTR: read it directly. (`to_string` goes through
+        // PropVariantToBSTR, which Wine lacks; the test lab runs there.)
+        let raw = &value.Anonymous.Anonymous;
+        if raw.vt == VT_LPWSTR && !raw.Anonymous.pwszVal.is_null() {
+            return Ok(raw.Anonymous.pwszVal.to_string().unwrap_or_default());
+        }
         Ok(value.to_string())
     }
 }
@@ -633,7 +639,6 @@ impl Endpoint {
         // Preferred: low-latency shared stream in the native mix format.
         if let Some(fmt) = mix_fmt.filter(|f| f.sample_rate == INTERNAL_RATE) {
             let (mut def, mut fund, mut min, mut max) = (0u32, 0u32, 0u32, 0u32);
-            client.GetSharedModeEnginePeriod(mix, &mut def, &mut fund, &mut min, &mut max)?;
             // The engine runs at one period for all its streams: if another
             // app already runs it at a larger one, ours gets that one too.
             let mut cur_fmt = std::ptr::null_mut();
@@ -642,17 +647,24 @@ impl Endpoint {
             if !cur_fmt.is_null() {
                 CoTaskMemFree(Some(cur_fmt as *const _));
             }
-            detail = format!(
-                "engine-periodes (frames): standaard {def}, fundamenteel {fund}, min {min}, max {max}, nu {cur}"
-            );
-            match client.InitializeSharedAudioStream(
-                AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-                min,
-                mix,
-                None,
-            ) {
-                Ok(()) => return Ok((fmt, min, true, detail)),
-                Err(e) => detail = format!("{detail}; InitializeSharedAudioStream: {e}"),
+            // An error here only rules out the low-latency path; the classic
+            // Initialize below may still work.
+            match client.GetSharedModeEnginePeriod(mix, &mut def, &mut fund, &mut min, &mut max) {
+                Ok(()) => {
+                    detail = format!(
+                        "engine-periodes (frames): standaard {def}, fundamenteel {fund}, min {min}, max {max}, nu {cur}"
+                    );
+                    match client.InitializeSharedAudioStream(
+                        AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                        min,
+                        mix,
+                        None,
+                    ) {
+                        Ok(()) => return Ok((fmt, min, true, detail)),
+                        Err(e) => detail = format!("{detail}; InitializeSharedAudioStream: {e}"),
+                    }
+                }
+                Err(e) => detail = format!("GetSharedModeEnginePeriod: {e}"),
             }
         }
 

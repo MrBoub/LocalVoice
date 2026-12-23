@@ -344,6 +344,8 @@ pub enum EngineEvent {
     RemoteSet(crate::remote::RemoteSet),
     /// Pairing confirmed on both sides: the UI stores this in `config.toml`.
     Paired(PairedPeer),
+    /// LocalVoice was started a second time: show the settings window.
+    ShowWindow,
     /// Something the user should know once (e.g. "Microfoon bezet:
     /// terugval naar gedeelde modus"). Dutch.
     Notice(String),
@@ -494,6 +496,45 @@ impl EngineSide {
 // ---------------------------------------------------------------------------
 // Presentation helpers (pure, tested)
 // ---------------------------------------------------------------------------
+
+/// What the user should see for the engine's state, most urgent first: no
+/// sound at all, then a live connection, then why it cannot connect.
+pub fn engine_status(
+    link: crate::link::LinkStatus,
+    peer_name: &str,
+    latency_ms: f32,
+    muted: bool,
+    audio_error: Option<&str>,
+    version_mismatch: Option<String>,
+    notice: Option<&str>,
+) -> EngineStatus {
+    if let Some(e) = audio_error {
+        // Also while connected: a green icon without sound would be a lie.
+        return EngineStatus::Problem(audio_error_text(e));
+    }
+    if link == crate::link::LinkStatus::Connected {
+        return EngineStatus::connected(peer_name, latency_ms, muted);
+    }
+    match (version_mismatch, notice) {
+        // Can never connect: say so instead of "searching" forever.
+        (Some(v), _) => EngineStatus::Problem(v),
+        (None, Some(n)) => EngineStatus::Problem(n.into()),
+        (None, None) => EngineStatus::Searching,
+    }
+}
+
+/// Dutch text for a sound device that does not open ("Capture: ..." /
+/// "Render: ..." from the audio backend).
+pub fn audio_error_text(e: &str) -> String {
+    let what = if e.starts_with("Capture") {
+        "de microfoon kan niet worden geopend"
+    } else if e.starts_with("Render") {
+        "de koptelefoon kan niet worden geopend"
+    } else {
+        "een geluidsapparaat kan niet worden geopend"
+    };
+    format!("Geen geluid: {what}. Is de headset aangesloten? LocalVoice blijft het proberen. ({e})")
+}
 
 /// Tray icon colour (spec "Tray-icoon").
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -1180,5 +1221,40 @@ mod tests {
             "Meting mislukt: Andere pc staat dit niet toe"
         );
         assert_eq!(UiSnapshot::default().round_trip, RoundTripView::Idle);
+    }
+
+    #[test]
+    fn no_sound_is_a_problem_even_while_connected() {
+        use crate::link::LinkStatus::*;
+        let st = |link, audio, mismatch: Option<&str>, notice| {
+            engine_status(
+                link,
+                "PC",
+                20.0,
+                false,
+                audio,
+                mismatch.map(Into::into),
+                notice,
+            )
+        };
+        let EngineStatus::Problem(text) = st(Connected, Some("Capture: weg"), None, None) else {
+            panic!("connected without sound must not look fine");
+        };
+        assert!(text.contains("microfoon") && text.contains("weg"), "{text}");
+        assert!(audio_error_text("Render: x").contains("koptelefoon"));
+        // Without an audio problem: as before.
+        assert!(matches!(
+            st(Connected, None, Some("versie"), Some("melding")),
+            EngineStatus::Connected { .. }
+        ));
+        assert_eq!(
+            st(Searching, None, Some("versie"), Some("melding")),
+            EngineStatus::Problem("versie".into())
+        );
+        assert_eq!(
+            st(Searching, None, None, Some("melding")),
+            EngineStatus::Problem("melding".into())
+        );
+        assert_eq!(st(Searching, None, None, None), EngineStatus::Searching);
     }
 }

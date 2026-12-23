@@ -214,7 +214,9 @@ fn run_settings_window(shell: &Rc<RefCell<Shell>>, waker: &Waker) {
     sh.save_now();
     if let Err(e) = result {
         // E.g. no OpenGL 2 driver. Don't retry in a loop: show it in the menu.
-        sh.settings_error = Some(format!("Instellingenvenster kon niet openen: {e}"));
+        let msg = format!("Instellingenvenster kon niet openen: {e}");
+        crate::logfile::line(&msg);
+        sh.settings_error = Some(msg);
     }
 }
 
@@ -418,6 +420,7 @@ impl Shell {
                 }
                 EngineEvent::Notice(text) => self.notice = Some((text, Instant::now())),
                 EngineEvent::RemoteSet(change) => self.apply_remote(change),
+                EngineEvent::ShowWindow => self.request_open_settings(),
             }
         }
         self.snapshot = self.engine.snapshot();

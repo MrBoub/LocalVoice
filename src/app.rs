@@ -32,8 +32,8 @@ use crate::platform::{autostart, firewall};
 use crate::protocol::{Fingerprint, PROTOCOL_VERSION};
 use crate::remote::{self, RemoteDevices, RemoteLevels, RemoteMsg, RemoteState, RemoteStats};
 use crate::ui_model::{
-    engine_link, AudioDevice, EngineEvent, EngineSide, EngineStats, EngineStatus, PairingPrompt,
-    PairingState, RemoteView, RoundTripView, UiCommand, UiSnapshot,
+    engine_link, AudioDevice, EngineEvent, EngineSide, EngineStats, PairingPrompt, PairingState,
+    RemoteView, RoundTripView, UiCommand, UiSnapshot,
 };
 
 /// Wait this long after the last power/IP event before reconnecting.
@@ -54,7 +54,7 @@ fn peer_name(fp: Option<Fingerprint>) -> String {
 
 /// Entry point for the tray app. Returns when the user chooses "Afsluiten".
 pub fn run() -> Result<(), String> {
-    let _instance = match SingleInstance::acquire() {
+    let instance = match SingleInstance::acquire() {
         Ok(i) => i,
         Err(_) => {
             // Already running: bring that one to the front and leave.
@@ -118,6 +118,21 @@ pub fn run() -> Result<(), String> {
     let (link, side) = engine_link(initial);
 
     let quit = Arc::new(AtomicBool::new(false));
+    // Started a second time (double click on the exe): that process signals
+    // us and exits; we show the settings window.
+    let show = {
+        let (quit, events) = (quit.clone(), side.event_sender());
+        thread::Builder::new()
+            .name("show-request".into())
+            .spawn(move || {
+                while !quit.load(Ordering::Relaxed) {
+                    if instance.wait_show_request(Duration::from_millis(500)) {
+                        let _ = events.send(EngineEvent::ShowWindow);
+                    }
+                }
+            })
+            .map_err(|e| e.to_string())?
+    };
     let control = {
         let quit = quit.clone();
         thread::Builder::new()
@@ -129,6 +144,7 @@ pub fn run() -> Result<(), String> {
     let ui_result = crate::ui::run_ui(link, config_path);
     quit.store(true, Ordering::Relaxed);
     let _ = control.join();
+    let _ = show.join();
     ui_result.map_err(|e| format!("{e:?}"))
 }
 
@@ -305,7 +321,9 @@ impl Control {
             }
             let died = !self.engine.audio_alive();
             if (device_changed || died) && self.last_audio_try.elapsed() >= AUDIO_RETRY {
-                if died {
+                // Retried every second while a device is missing: only log
+                // that a running stream stopped, not every attempt.
+                if died && self.engine.state().audio_error.is_none() {
                     crate::logfile::line(format!(
                         "Audio-stream gestopt: {}",
                         self.backend
@@ -571,6 +589,7 @@ impl Control {
     fn restart_audio(&mut self) {
         self.last_audio_try = Instant::now();
         self.backend.clear_error();
+        let before = self.engine.state().audio_error;
         match self.engine.restart_audio(&self.backend) {
             Ok(()) => {
                 crate::logfile::line("Audio-apparaten (opnieuw) geopend");
@@ -587,8 +606,10 @@ impl Control {
                     .set_notice((!notice.is_empty()).then(|| notice.join(" ")));
             }
             Err(e) => {
-                crate::logfile::line(format!("Audio openen mislukt: {e}"));
-                self.engine.set_notice(Some(format!("Audio-apparaat: {e}")));
+                // The state carries the error for the window and the tray.
+                if before.as_deref() != Some(e.as_str()) {
+                    crate::logfile::line(format!("Audio openen mislukt: {e}"));
+                }
             }
         }
     }
@@ -797,15 +818,15 @@ impl Control {
             }
         }
 
-        let status = match (&st.notice, st.link, mismatch) {
-            (_, LinkStatus::Connected, _) => {
-                EngineStatus::connected(peer_name(st.peer), snap.latency_ms(), st.muted)
-            }
-            // Can never connect: say so instead of "searching" forever.
-            (_, _, Some(v)) => EngineStatus::Problem(version_mismatch_text(v)),
-            (Some(n), _, _) => EngineStatus::Problem(n.clone()),
-            _ => EngineStatus::Searching,
-        };
+        let status = crate::ui_model::engine_status(
+            st.link,
+            &peer_name(st.peer),
+            snap.latency_ms(),
+            st.muted,
+            st.audio_error.as_deref(),
+            mismatch.map(version_mismatch_text),
+            st.notice.as_deref(),
+        );
         let pairing = match &st.pairing {
             PairingUi::Idle => PairingState::Idle,
             PairingUi::Searching => PairingState::Waiting { seconds_left: 60 },
