@@ -103,3 +103,6 @@
 - **Tries:** starting over after 100 ms of silence, then 40 ms: right in the model, not enough in the lab (the silence is shorter there, followed by an uneven start). So the sender now also skips 640 sequence numbers; the receiver already started over on such a jump, but kept the reserve logic running.
 - No change for hiccups up to 30 ms (16 model scenarios compared).
 - **Lab limit:** switching on exclusive mode ends the app under Wine (`RoOriginateErrorW` is missing there; it exists in Windows).
+
+### 08:27 B48 — Console mode behaves like the app → done
+- Since tonight the engine keeps running without a sound device, so the console no longer stopped with an error there: it now says so and keeps trying.

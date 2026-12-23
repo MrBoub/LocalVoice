@@ -175,6 +175,7 @@ mod platform {
             capture_device: cfg.capture_device.clone(),
             render_device: cfg.render_device.clone(),
             low_latency: cfg.low_latency_mode,
+            experiments: cfg.experiments,
             ..Default::default()
         };
         let engine_cfg = EngineConfig {
@@ -189,8 +190,15 @@ mod platform {
             Ok(msg) => crate::logfile::line(msg),
             Err(e) => crate::logfile::line(e),
         }
-        let engine = Engine::start(engine_cfg, identity, &backend).unwrap_or_else(|e| fail(e));
+        let engine = Engine::start_with(engine_cfg, identity, &backend, cfg.experiments)
+            .unwrap_or_else(|e| fail(e));
+        engine.set_high_pass(cfg.high_pass);
+        engine.set_beacon_targets(crate::platform::net::beacon_targets());
+        println!("Experimenten: {}", cfg.experiments.summary());
         let st = engine.state();
+        if let Some(e) = &st.audio_error {
+            println!("Geen geluid: {e}");
+        }
         for (label, info) in [("Microfoon", &st.capture), ("Headset  ", &st.render)] {
             if let Some(i) = info {
                 println!("{}", i.describe(label));
