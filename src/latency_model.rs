@@ -564,7 +564,7 @@ mod tests {
     /// switching them on (more cases: docs/latency-research.md F).
     #[test]
     fn forecast_of_a_shorter_reserve_comes_true() {
-        for gap_every_s in [2.0, 120.0] {
+        for gap_every_s in [2.0, 120.0, f64::INFINITY] {
             let c = ModelCfg {
                 radio_gap_prob: 144.0 / SAMPLE_RATE as f64 / gap_every_s,
                 radio_gap_ms: 15.0,
@@ -586,6 +586,31 @@ mod tests {
                 assert!((told - real).abs() < 1.5);
                 assert!(off.forecast_dry[i].abs_diff(on.underruns) <= 3 + on.underruns / 2);
             }
+        }
+    }
+
+    /// Regular dips (wireless mic, a busy PC) are covered by the headroom.
+    /// The drift controller used to take them for clock drift, ran to
+    /// -1000 ppm and made audio that then had to be thrown away: over 1 s
+    /// per hour, and 2 ms more delay all the time.
+    #[test]
+    fn regular_dips_do_not_drive_the_controller_off() {
+        for (cap, ren, exclusive) in [(144, 144, true), (480, 144, true), (144, 480, false)] {
+            let c = ModelCfg {
+                radio_gap_prob: cap as f64 / 48_000.0 / 5.0,
+                radio_gap_ms: 15.0,
+                seconds: 900.0,
+                warmup_s: 60.0,
+                ..ModelCfg::new("dips", cap, ren, exclusive)
+            };
+            let r = run_seeds(&c, 2);
+            println!(
+                "{cap} -> {ren}: {:.1} ms (p99 {:.1}), thrown away {:.0} ms, underruns {}",
+                r.lat_mean, r.lat_p99, r.skipped_ms, r.underruns
+            );
+            assert!(r.skipped_ms < 50.0, "{} ms thrown away", r.skipped_ms);
+            assert!(r.lat_p99 - r.lat_mean < 5.0);
+            assert!(r.underruns < 8);
         }
     }
 

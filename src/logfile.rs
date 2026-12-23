@@ -11,6 +11,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+#[cfg(not(windows))]
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_BYTES: u64 = 1024 * 1024;
@@ -46,7 +47,19 @@ pub fn path() -> Option<PathBuf> {
         .map(|s| s.path.clone())
 }
 
+/// "2026-11-17 19:04:05", the clock on the wall.
+#[cfg(windows)]
+fn timestamp() -> String {
+    // SAFETY: plain call without arguments.
+    let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+        t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond
+    )
+}
+
 /// "2026-11-17 18:04:05 UTC" without pulling in a date crate.
+#[cfg(not(windows))]
 fn timestamp() -> String {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -126,7 +139,12 @@ mod tests {
     #[test]
     fn timestamp_format() {
         let t = timestamp();
-        assert_eq!(t.len(), "2026-11-17 18:04:05 UTC".len(), "{t}");
+        let example = if cfg!(windows) {
+            "2026-11-17 19:04:05"
+        } else {
+            "2026-11-17 18:04:05 UTC"
+        };
+        assert_eq!(t.len(), example.len(), "{t}");
         assert!(t.starts_with("20"), "{t}");
     }
 

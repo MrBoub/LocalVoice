@@ -930,9 +930,6 @@ impl Control {
         }
     }
 
-    /// Copies engine state into the UI snapshot and emits one-shot events.
-    /// Writes state changes and glitches to the log file, plus a stats
-    /// line every minute. Runs on the control thread at 10 Hz.
     /// Writes the summary of the conversation (or of the part with the
     /// settings used until now) to the log and starts a new one.
     fn close_tally(&mut self) {
@@ -949,9 +946,14 @@ impl Control {
         }
     }
 
+    /// Writes state changes and glitches to the log file, plus a stats
+    /// line every minute. Runs on the control thread at 10 Hz.
     fn log_changes(&mut self, st: &EngineState, snap: &crate::engine::Snapshot) {
         let log = crate::logfile::line;
-        let step = std::mem::replace(&mut self.tally_at, Instant::now()).elapsed();
+        // At most a second: a night of standby is not a conversation.
+        let step = std::mem::replace(&mut self.tally_at, Instant::now())
+            .elapsed()
+            .min(Duration::from_secs(1));
         if st.link == LinkStatus::Connected {
             let glitches = snap.underruns + snap.concealed;
             let reserve = crate::tally::Reserve {
@@ -1029,6 +1031,7 @@ impl Control {
         }
     }
 
+    /// Copies engine state into the UI snapshot and emits one-shot events.
     fn publish(&mut self) {
         let st: EngineState = self.engine.state();
         let snap = self.engine.snapshot();

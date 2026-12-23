@@ -65,7 +65,7 @@ fn compares_on_the_users_kind_of_pcs() {
         remote_period: 144,
     };
     let original = Experiments {
-        robust_trough: true,
+        conceal_pitch: true,
         ..Default::default()
     };
     let settle = Duration::from_secs(6);

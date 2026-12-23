@@ -58,3 +58,16 @@
 - Change: `lean_reserve`; forecast of both reserve experiments during a normal conversation; `examples/conceal.rs` plays a recording with random stutters.
 - Evidence: `docs/latency-research.md` F. Compared rank 3/10/20 and three controller settings; hold and cross-fade lengths made no difference, so left alone.
 - Honest limit: synthetic speech, nobody has listened. Whether it helps depends on how often the headset really stutters; the log will tell after one evening.
+- **Process error:** 703614b was pushed while the harness had failed in that round (the commit script did not look at the result; it does now). Cause: the VM woke a thread late. Compared with the previous code in 14 alternating runs: a dropout in 2 (old) and 3 (new) of 14, always with 5-20 ms wake-up delay; the change of B31 only acts after a dropout. Two more full harness runs were green.
+
+### 04:58 B33-B36 — Rubbish test, local log times, smaller fixed margin, soak → done
+- Self-review of tonight's changes: found a night of standby counted as conversation time (fixed) and a misplaced comment.
+- `lean_reserve` without the fixed crossing margin: her voice to PC1 in the model 23.2 -> 11.2 ms with a gap every two minutes.
+
+### 05:30 B37 — Drift controller ran away on regular dips → done
+- **Seen:** soak test of the real exe: no clock difference, yet 50 ms of audio thrown away per minute and the controller at -1000 ppm.
+- **Cause:** it steered on the lowest trough of 2 s (every dip counts four times), while anything over target + 5 ms is thrown away without counting. One-sided, so it winds up.
+- **Tried:** counting the thrown-away part, clamping dips (both only soften it), steering on the second- or third-lowest trough. Third-lowest within the headroom: nothing thrown away, identical without dips.
+- **Downside, measured:** stalls of up to 30 ms every 10 s: 37 -> 69 dropouts per hour, because the overfull buffer used to hide some.
+- `robust_trough` was a weaker form of this and is gone; old configs with that key still load.
+- Soak: 48 minutes, memory, threads and handles flat.

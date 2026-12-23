@@ -1,6 +1,6 @@
 # Backlog — nachtrun 2026-12-23
 
-Lens usage this run: performance 1 · latency 1 · robustness 2 · tests 1 · observability 1 · ux 2 · field 1 · prior-art 1 · deps 1 · security 1 · simplify 0 · roadmap 1 · instruments 2 · portability 1
+Lens usage this run: performance 1 · latency 1 · robustness 3 · tests 1 · observability 1 · ux 2 · field 1 · prior-art 1 · deps 1 · security 1 · simplify 0 · roadmap 1 · instruments 2 · portability 1
 
 Status: `ready` · `doing` · `done` · `parked` · `dropped`
 
@@ -38,3 +38,8 @@ Status: `ready` · `doing` · `done` · `parked` · `dropped`
 | B30 | dropped | - | security | `snow` 0.9.6: open advisories? | RustSec search | only RUSTSEC-2024-0011, fixed in 0.9.5 |
 | B31 | done | 20 | field | after a dropout the controller inserts another 1-2 ms of silence although the buffer is full again (found while testing B29) | model, 48 runs of half an hour | fixed in the default behaviour: inserted silence -62 %, same delay, dropouts 66 -> 63 |
 | B32 | done | 20 | latency | much smaller reserve because holes are filled (`lean_reserve`), forecast included | model 6 scenarios, speech with random stutters, 3 h drift | 6-14 ms less delay when the mic stutters, 24-111 filled holes per hour; default off |
+| B33 | done | 16 | robustness | rubbish on the UDP port: no crash, no lost session, nothing audible | `tests/network_noise.rs`: 13,000 damaged or random packets in 4 s | nothing found; 0 frames lost; stays as a test |
+| B34 | done | 9 | ux | log times in local time instead of UTC | unit test, lab | |
+| B35 | done | 20 | latency | `lean_reserve`: also drop the fixed 3 ms for crossing bursts, let the statistics find it | model, 3 h drift, forecast | another 2-3 ms, 0-26 holes of 1 ms per hour |
+| B36 | done | 6 | robustness | soak: memory, handles, threads of the real exe | lab, sampled every minute | 48 min: memory +0.2 MB, threads 10, handles 59, all flat; led to B37 |
+| B37 | done | 25 | robustness | **bug, default behaviour:** drift controller ran to -1000 ppm on regular dips and threw away its own audio | soak log; model; regression test fails on the old code | 2 ms less delay with dips, nothing thrown away; more ticks when stalls exceed 20 ms |

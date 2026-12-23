@@ -22,7 +22,7 @@
 
 use std::io::ErrorKind;
 use std::net::{SocketAddr, UdpSocket};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -207,7 +207,7 @@ type PacketProducer = rtrb::Producer<RxPacket>;
 #[derive(Default)]
 struct Stats {
     headroom: AtomicU32,
-    forecast: [(AtomicU32, AtomicU64); 2],
+    forecast: [(AtomicI32, AtomicU64); 2],
     stalled: AtomicU64,
     sessions: AtomicU64,
     sent: AtomicU64,
@@ -761,7 +761,7 @@ impl Engine {
             gate_level_db: f32::from_bits(self.shared.gate_level_db.load(Ordering::Relaxed)),
             headroom_ms: r(&s.headroom),
             forecast: [0, 1].map(|i| crate::playout::Would {
-                headroom: s.forecast[i].0.load(Ordering::Relaxed) as usize,
+                headroom: s.forecast[i].0.load(Ordering::Relaxed),
                 dry: l(&s.forecast[i].1),
             }),
             stalled: l(&s.stalled),
@@ -1104,7 +1104,7 @@ fn start_audio(
         st.stalled.store(ps.stalled_frames, Ordering::Relaxed);
         st.headroom.store(ps.headroom as u32, Ordering::Relaxed);
         for (to, w) in st.forecast.iter().zip(&ps.forecast) {
-            to.0.store(w.headroom as u32, Ordering::Relaxed);
+            to.0.store(w.headroom, Ordering::Relaxed);
             to.1.store(w.dry, Ordering::Relaxed);
         }
         st.late.store(playout.jb.stats.late, Ordering::Relaxed);

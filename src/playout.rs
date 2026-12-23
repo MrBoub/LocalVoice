@@ -71,9 +71,10 @@ const MAX_BUMP: usize = SAMPLE_RATE as usize / 200;
 /// Experiment `lean_reserve`: this many windows of the last 5 minutes may
 /// go beyond the reserve: about 2 filled holes a minute at most.
 const LEAN_RANK: usize = 10;
-/// ... and the controller steers on the third-lowest trough of the last
-/// four windows, so two dips in 2 s do not fill the buffer.
-const LEAN_STEER: usize = 2;
+
+/// The drift controller steers on this trough of the last four windows,
+/// counted from the lowest (0): two dips in 2 s are not clock drift.
+const STEER: usize = 2;
 
 /// Experiment `stat_headroom`: windows of headroom need kept (5 min).
 const NEED_WINDOWS: usize = 600;
@@ -150,8 +151,9 @@ impl NeedTracker {
 /// What one experiment would have done; see [`Forecast`].
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Would {
-    /// The headroom it would have now, in samples.
-    pub headroom: usize,
+    /// The headroom it would have now, in samples; less than zero if it
+    /// would do without part of the fixed reserve as well.
+    pub headroom: i32,
     /// Windows of 0.5 s that would have run dry with it.
     pub dry: u64,
 }
@@ -164,18 +166,31 @@ pub struct Would {
 struct Forecast {
     need: NeedTracker,
     stat_headroom: f64,
+    /// `lean_reserve` has no crossing reserve: needs with that on top.
+    lean_need: NeedTracker,
 }
 
 impl Forecast {
-    fn close_window(&mut self, would: &mut [Would; 2]) {
-        let need = self.need.cur;
-        for w in would.iter_mut() {
-            w.dry += (need > w.headroom + JITTER_RESERVE) as u64;
+    /// `need`: samples of headroom this window would have taken to stay at
+    /// the reserve (less than zero: some to spare).
+    fn record(&mut self, need: f64, crossing: usize) {
+        self.need.record(need.max(0.0) as usize);
+        self.lean_need
+            .record((need + crossing as f64).max(0.0) as usize);
+    }
+
+    fn close_window(&mut self, crossing: usize, would: &mut [Would; 2]) {
+        let crossing = crossing as i32;
+        let needs = [self.need.cur as i32, self.lean_need.cur as i32 - crossing];
+        for (w, need) in would.iter_mut().zip(needs) {
+            w.dry += (need > w.headroom + JITTER_RESERVE as i32) as u64;
         }
         let want = (self.need.close_window() as f64).min(MAX_HEADROOM);
         self.stat_headroom = (self.stat_headroom - STAT_DECAY).max(want);
-        would[0].headroom = self.stat_headroom as usize;
-        would[1].headroom = self.need.beyond(LEAN_RANK).min(MAX_HEADROOM as usize);
+        would[0].headroom = self.stat_headroom as i32;
+        self.lean_need.close_window();
+        let lean = self.lean_need.beyond(LEAN_RANK).min(MAX_HEADROOM as usize);
+        would[1].headroom = lean as i32 - crossing;
     }
 }
 
@@ -421,6 +436,7 @@ impl Playout {
             forecast: Forecast {
                 need: NeedTracker::new(),
                 stat_headroom: 0.0,
+                lean_need: NeedTracker::new(),
             },
             stats: PlayoutStats::default(),
         }
@@ -462,7 +478,13 @@ impl Playout {
     /// trough history sees the worst lattice point, and clock drift can
     /// only move the true worst phase up to one lattice step away from it.
     /// Equal periods (or one a multiple of the other): gcd = min, unchanged.
+    ///
+    /// Experiment `lean_reserve`: nothing fixed. What the crossing really
+    /// takes shows up as a need in the windows where it happens.
     fn crossing_reserve(&self) -> usize {
+        if self.experiments.lean_reserve {
+            return 0;
+        }
         if self.experiments.lattice_reserve {
             gcd(self.remote_period, self.render_period)
         } else {
@@ -609,7 +631,7 @@ impl Playout {
                             self.headroom = self.headroom.max(need).min(MAX_HEADROOM);
                         } else {
                             let need = self.headroom + (JITTER_RESERVE as f64) + bump;
-                            self.forecast.need.record(need as usize);
+                            self.forecast.record(need, self.crossing_reserve());
                             self.headroom = (self.headroom + bump).min(MAX_HEADROOM);
                         }
                     }
@@ -675,21 +697,24 @@ impl Playout {
         };
     }
 
-    /// Experiment `robust_trough`: the trough the PI controller steers on.
-    /// A dip in a single window that the headroom already covers (a radio
-    /// gap followed by its burst) is ignored: the controller steers on the
-    /// second-lowest trough of the history, unless the lowest is more than
-    /// `headroom` below it. Without headroom this is the plain minimum.
-    /// (Like NetEq, which compares a *filtered* buffer level with its
-    /// target so that one late burst does not trigger time-stretching.)
-    fn robust_low(&self, low: usize) -> usize {
+    /// The trough the drift controller steers on. `low`: lowest of the last
+    /// 2 s.
+    ///
+    /// Not simply `low`: dips are what the headroom is for. Filling the
+    /// buffer after each of them, while anything far above the target is
+    /// thrown away without counting, drove the controller to -1000 ppm: it
+    /// kept making audio that it then had to discard, on top of a reserve
+    /// that already covered the dip. A dip deeper than the headroom counts
+    /// for the part beyond it; with `lean_reserve` that is meant to happen
+    /// now and then.
+    fn steer_low(&self, low: usize) -> usize {
         let mut sorted = self.troughs;
         sorted.sort_unstable();
-        let second = sorted[1];
-        if second == usize::MAX {
-            return low;
+        match sorted[STEER] {
+            usize::MAX => low,
+            t if self.experiments.lean_reserve => t,
+            t => t.min(low + self.headroom as usize),
         }
-        second.min(low + self.headroom as usize)
     }
 
     fn observe(&mut self, rendered: usize) {
@@ -733,8 +758,10 @@ impl Playout {
         } else {
             if self.primed && self.windows >= SETTLE_WINDOWS {
                 let need = self.headroom + JITTER_RESERVE as f64 - trough as f64;
-                self.forecast.need.record(need.max(0.0) as usize);
-                self.forecast.close_window(&mut self.stats.forecast);
+                let crossing = self.crossing_reserve();
+                self.forecast.record(need, crossing);
+                self.forecast
+                    .close_window(crossing, &mut self.stats.forecast);
             }
             self.headroom = (self.headroom - HEADROOM_DECAY).max(0.0);
         }
@@ -771,21 +798,7 @@ impl Playout {
             self.stats.ppm = self.integral;
             return;
         }
-        let steer = if self.experiments.lean_reserve {
-            // Dips below the reserve are meant to happen now and then; they
-            // must not fill the buffer.
-            let mut sorted = self.troughs;
-            sorted.sort_unstable();
-            if sorted[LEAN_STEER] == usize::MAX {
-                low
-            } else {
-                sorted[LEAN_STEER]
-            }
-        } else if self.experiments.robust_trough {
-            self.robust_low(low)
-        } else {
-            low
-        };
+        let steer = self.steer_low(low);
         let err = steer as f64 - target as f64;
         self.integral = (self.integral + KI * err).clamp(-MAX_PPM, MAX_PPM);
         self.stats.ppm = (KP * err + self.integral).clamp(-MAX_PPM, MAX_PPM);
@@ -1249,22 +1262,26 @@ mod tests {
     }
 
     #[test]
-    fn robust_trough_ignores_single_dips_within_headroom() {
+    fn controller_ignores_dips_within_headroom() {
         let mut p = Playout::new();
-        p.set_experiments(exp(|e| e.robust_trough = true));
         p.troughs = [500, 200, 520, 510];
         // No headroom: the plain minimum.
-        assert_eq!(p.robust_low(200), 200);
-        // Headroom covers the dip: steer on the second-lowest.
+        assert_eq!(p.steer_low(200), 200);
+        // Headroom covers the dip: steer on what is normal.
         p.headroom = 400.0;
-        assert_eq!(p.robust_low(200), 500);
+        assert_eq!(p.steer_low(200), 510);
         // Dip deeper than the headroom: only the part beyond it counts.
         p.headroom = 100.0;
-        assert_eq!(p.robust_low(200), 300);
-        // Two dips: the second-lowest is itself a dip.
+        assert_eq!(p.steer_low(200), 300);
+        // Two dips are still dips, three are the new normal.
         p.headroom = 400.0;
         p.troughs = [500, 200, 250, 510];
-        assert_eq!(p.robust_low(200), 250);
+        assert_eq!(p.steer_low(200), 500);
+        p.troughs = [300, 200, 250, 510];
+        assert_eq!(p.steer_low(200), 300);
+        // Just started: not enough windows yet.
+        p.troughs = [500, 200, usize::MAX, usize::MAX];
+        assert_eq!(p.steer_low(200), 200);
     }
 
     #[test]
@@ -1356,7 +1373,7 @@ mod tests {
     #[test]
     fn three_hours_with_all_n4_experiments() {
         let all = exp(|e| {
-            e.apply_list("lattice_reserve,stat_headroom,robust_trough");
+            e.apply_list("lattice_reserve,stat_headroom");
         });
         let r = simulate_exp(200.0, 480, 1.0, 0.0, 480, false, THREE_HOURS, all);
         check("all N4: +200 ppm, 10 ms", &r, 200.0);
@@ -1371,7 +1388,7 @@ mod tests {
         let r = simulate_exp(-40.0, 144, 1.0, 0.0, 480, false, THREE_HOURS, all);
         check("all N4: -40 ppm, 3 ms -> 10 ms shared", &r, -40.0);
         // Each experiment on its own, on the user's exclusive direction.
-        for key in ["stat_headroom", "robust_trough"] {
+        for key in ["stat_headroom", "lattice_reserve"] {
             let one = exp(|e| {
                 e.apply_list(key);
             });
@@ -1384,7 +1401,9 @@ mod tests {
         }
     }
 
-    /// Without radio gaps a small reserve must not cause holes either.
+    /// Without radio gaps: hardly any holes (they are filled, and there is
+    /// no fixed reserve for the moments that a sender burst and a render
+    /// event swap order), and never a buffer that runs away.
     #[test]
     fn three_hours_with_lean_reserve() {
         let lean = exp(|e| e.lean_reserve = true);
@@ -1407,8 +1426,17 @@ mod tests {
                 THREE_HOURS,
                 lean,
             );
-            let name = format!("lean: {ppm} ppm, {burst} -> {render}, exclusive {exclusive}");
-            check(&name, &r, ppm);
+            println!(
+                "lean: {ppm} ppm, {burst} -> {render}, exclusive {exclusive}: {:.0} holes/h, \
+                 correction {:.1} ppm, avg above target {:.2} ms, trough max {:.1} ms",
+                r.underruns_after_warmup as f64 / 3.0,
+                r.effective_ppm,
+                r.avg_excess_ms,
+                r.max_trough_ms_after_warmup
+            );
+            assert!(r.underruns_after_warmup < 3 * 120, "more than two a minute");
+            assert!((r.effective_ppm - ppm).abs() < 10.0);
+            assert!(r.avg_excess_ms < 4.0 && r.max_trough_ms_after_warmup < 25.0);
         }
     }
 

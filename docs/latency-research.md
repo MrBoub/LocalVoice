@@ -169,18 +169,24 @@ Elke underrun is een hoorbaar gaatje. 3,5 ms winnen voor 12× zoveel gaatjes is 
 
   **Fout gevonden (2026-12-23):** na een underrun voegde de regelaar bij het volgende meetvenster nog eens 1–2 ms stilte in, terwijl de underrun de buffer al had bijgevuld. Een tweede gaatje dus. Weggehaald. Model, 4 soorten gaten × 2 apparaatcombinaties × 3 × 0,5 uur: vertraging gelijk (gem. 30,9 → 31,0 ms), underruns 66 → 63, ingevoegde stilte 214 → 82 ms. Met `stat_headroom`: underruns 142 → 139, stilte 412 → 140 ms. Ook de +1 ms reserve weglaten die erbij hoort geeft 0,7 ms winst maar 80 underruns; dat is niet gedaan.
 
-  **Experiment `lean_reserve` (2026-12-23).** Als een gat toch wordt opgevuld met de voortzetting van de stem (`conceal_pitch`), hoeft de reserve niet elk gat te dekken. De reserve is dan wat de op-tien-na-ergste halve seconde van de laatste 5 minuten nodig had. Losse dips vullen de buffer niet meer, en wat te veel is wordt naadloos weggehaald. Model, gaten tot 15 ms, 2 × 19 minuten:
+  **Experiment `lean_reserve` (2026-12-23).** Als een gat toch wordt opgevuld met de voortzetting van de stem (`conceal_pitch`), hoeft de reserve niet elk gat te dekken. De reserve is dan wat de op-tien-na-ergste halve seconde van de laatste 5 minuten nodig had. Ook de vaste marge voor het moment waarop een zendblok en een render-event van volgorde wisselen (de kleinste van de twee perioden, 3 ms bij deze pc's) vervalt: wat dat echt kost komt vanzelf in dezelfde statistiek terecht. Losse dips vullen de buffer niet meer, en wat te veel is wordt naadloos weggehaald. Model, gaten tot 15 ms, 2 × 29 minuten:
 
-  | Gat gemiddeld elke | Capture → render | Vertraging gem. nu → `lean_reserve` | Gaten per uur nu → dan |
+  | Capture → render | Gat gemiddeld elke | Vertraging gem. nu → `lean_reserve` | Gaten per uur nu → dan |
   |---|---|---|---|
-  | 2 s | 10 → 3 ms excl. | 42,9 → 36,1 ms | 5 → 90 |
-  | 2 s | 3 → 10 ms | 36,2 → 27,9 ms | 2 → 111 |
-  | 30 s | 10 → 3 ms excl. | 36,1 → 22,1 ms | 11 → 106 |
-  | 30 s | 3 → 10 ms | 27,4 → 19,7 ms | 8 → 58 |
-  | 120 s | 10 → 3 ms excl. | 32,0 → 20,1 ms | 13 → 38 |
-  | 120 s | 3 → 10 ms | 26,3 → 19,7 ms | 6 → 24 |
+  | 3 → 3 ms excl. (Nova-mic naar PC1) | geen | 12,5 → 10,6 ms | 0 → 26 van 1 ms |
+  | | 120 s | 23,2 → 11,2 ms | 6 → 49 |
+  | | 30 s | 24,3 → 13,7 ms | 3 → 111 |
+  | | 2 s | 26,7 → 24,3 ms | 3 → 54 |
+  | 3 → 10 ms gedeeld (PC1 naar de Nova) | geen | 19,9 → 16,9 ms | 0 → 0 |
+  | | 120 s | 28,9 → 17,5 ms | 7 → 24 |
+  | | 30 s | 28,0 → 18,2 ms | 6 → 78 |
+  | | 2 s | 32,8 → 28,0 ms | 1 → 107 |
+  | 10 → 3 ms excl. | geen | 20,2 → 17,5 ms | 0 → 0 |
+  | | 120 s | 32,9 → 18,6 ms | 8 → 34 |
+  | | 30 s | 35,9 → 21,5 ms | 7 → 108 |
+  | | 2 s | 38,7 → 36,2 ms | 3 → 70 |
 
-  Zonder gaten: 7 × 3 uur drift, 0 gaten. Hoorbaarheid op nagebootste spraak (53 gaten): klankverschil rond een gat 13,6 dB, gewone spraak 10,7 dB, een gat met stilte 48,8 dB. Dus bijna, niet helemaal, weg. De app voorspelt ook van dit experiment wat het in een echt gesprek zou schelen (model: 42 gaten voorspeld, 44 echt).
+  Bij 7 × 3 uur klokdrift zonder radiogaten: 0 tot 7 gaten per uur. De app voorspelt ook van dit experiment wat het in een echt gesprek zou schelen (model, winst voorspeld / echt: 6,4 / 7,3, 11,2 / 10,8 en 3,0 / 3,0 ms; gaten 42 / 45, 13 / 11 en 0 / 0). Hoorbaarheid, gemeten op nagebootste spraak: klankverschil rond een gat 13,0 tot 15,1 dB (126 gaten); gewone spraak 10,7 dB, een gat met stilte 48,8 dB. Dus bijna, niet helemaal, weg. Niemand heeft er nog naar geluisterd.
 
   Lees: bij zeldzame gaten is het pure winst (5 ms voor 1 extra tikje per uur), bij gaten elke halve minuut niet.
 * **Bron aanpakken:** het gat zit in de radio van de *mic*. Een korter USB-pad (dongle aan een voorpoort of verlengkabel, zodat de dongle vrij zicht heeft op de headset, weg van USB 3-poorten vanwege 2,4 GHz-storing) helpt waarschijnlijk meer dan elke buffer-truc.
@@ -263,3 +269,14 @@ Alle tikjes en gaten vallen in runs waarin de VM threads 7+ ms te laat wekte. He
 * **Mergen en in het veld controleren:** D en E. Beide zijn zelfherstellend en met één constante terug te zetten. Ze leveren samen 2,5 ms op PC2 en 1 ms op PC1.
 * **Niet doen:** snellere headroom-afbouw (F). Eerst een uur aan veldlog verzamelen over hoe vaak de radio-gaten voorkomen.
 * **Grootste volgende stap:** PC2's koptelefoon onder de 10 ms shared mode krijgen (A). Dat is goed voor ~25 ms, meer dan al het bovenstaande samen.
+
+- **De klokregelaar liep weg bij regelmatige haperingen (gevonden en hersteld 2026-12-23, standaardgedrag).** Gezien in de duurproef met de echte exe: geen klokverschil, toch elke minuut zo'n 50 ms geluid weggegooid. De regelaar stuurde op de laagste buffervulling van de laatste 2 s. Elke hapering telde dus als "te weinig voorraad", terwijl de headroom daar juist voor is. Omgekeerd telde "veel te veel voorraad" (meer dan 5 ms) niet mee, omdat dan frames worden weggegooid. Zo liep hij naar -1000 ppm: hij maakte zelf extra geluid en gooide dat weer weg. Nu stuurt hij op de op-twee-na-laagste vulling; alleen het deel van een dip dat dieper is dan de headroom telt nog. Zonder headroom verandert er niets. Model, 4 × 29 minuten:
+
+  | Situatie (3 → 3 ms excl.) | Vertraging gem. | 99 % onder | Weggegooid per uur | Gaten per uur |
+  |---|---|---|---|---|
+  | geen haperingen | 12,2 → 12,2 ms | 13,6 → 13,6 ms | 0 → 0 | 0 → 0 |
+  | radiogat tot 15 ms, elke 5 s | 26,6 → 24,9 ms | 31,9 → 27,0 ms | 1316 → 0 ms | 3 → 1 |
+  | threads tot 15 ms te laat, elke 2 s | 27,5 → 25,0 ms | 35,1 → 27,3 ms | 2770 → 0 ms | 3 → 1 |
+  | threads tot 30 ms te laat, elke 10 s | 34,8 → 32,3 ms | 40,5 → 38,5 ms | 744 → 127 ms | **37 → 69** |
+
+  De laatste regel is de keerzijde: haperingen langer dan de maximale headroom (20 ms) werden soms toevallig opgevangen door de te volle buffer. Het experiment `robust_trough` (een zwakkere vorm hiervan) is vervallen.
