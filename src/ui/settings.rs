@@ -128,7 +128,15 @@ fn draw(sh: &mut Shell, ui: &mut egui::Ui) {
     let paired = sh.config.paired_peer.is_some();
     // The default egui font has no "●"/"○": draw the status dot ourselves.
     let line = status_line(&sh.snapshot.status, paired);
-    let text = line.trim_start_matches(['●', '○', '⚠', ' ']).to_string();
+    let mut text = line.trim_start_matches(['●', '○', '⚠', ' ']).to_string();
+    if sh.snapshot.status == EngineStatus::Searching
+        && matches!(
+            sh.snapshot.pairing,
+            PairingState::Waiting { .. } | PairingState::Confirm(_)
+        )
+    {
+        text = "Bezig met koppelen…".into(); // not "kies Koppelen…"
+    }
     let [r, g, b] = tray_colour(&sh.snapshot.status).rgb();
     ui.horizontal(|ui| {
         let (rect, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
@@ -136,6 +144,9 @@ fn draw(sh: &mut Shell, ui: &mut egui::Ui) {
             .circle_filled(rect.center(), 6.5, Color32::from_rgb(r, g, b));
         ui.heading(text);
     });
+    if let Some(why) = sh.snapshot.remote.as_ref().and_then(|r| r.silence_reason()) {
+        ui.label(why);
+    }
     if let Some((notice, _)) = &sh.notice {
         ui.colored_label(WARN, format!("Let op: {notice}"));
     }

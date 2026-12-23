@@ -73,6 +73,24 @@ pub struct RemoteState {
     /// "Bromfilter" on.
     #[serde(default)]
     pub high_pass: bool,
+    /// Windows name of that PC (see [`clean_name`]); empty = older version.
+    #[serde(default)]
+    pub name: String,
+    /// The person there muted their microphone.
+    #[serde(default)]
+    pub muted: bool,
+    /// A sound device there does not open: they hear and send nothing.
+    #[serde(default)]
+    pub no_sound: bool,
+}
+
+/// Longest PC name shown.
+const MAX_PC_NAME: usize = 24;
+
+/// A PC name fit for one line in the tray: printable, trimmed, short.
+pub fn clean_name(name: &str) -> String {
+    let printable: String = name.chars().filter(|c| !c.is_control()).collect();
+    printable.trim().chars().take(MAX_PC_NAME).collect()
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -209,6 +227,9 @@ pub fn decode(body: &[u8]) -> Option<RemoteMsg> {
             _ => {}
         }
     }
+    if let RemoteMsg::State { state } = &mut msg {
+        state.name = clean_name(&state.name);
+    }
     if let RemoteMsg::MeasureStart { duration_ms, .. } = &mut msg {
         *duration_ms = (*duration_ms).min(MAX_MEASURE_MS);
     }
@@ -261,6 +282,9 @@ mod tests {
                 measuring: true,
                 version: "0.1.0+abc1234".into(),
                 high_pass: true,
+                name: "SPEL-PC".into(),
+                muted: true,
+                no_sound: true,
             },
         });
         roundtrip(RemoteMsg::Devices {
@@ -332,6 +356,9 @@ mod tests {
                     "version",
                     "high_pass",
                     "threshold_db",
+                    "name",
+                    "muted",
+                    "no_sound",
                 ]
                 .iter()
                 .any(|k| l.starts_with(k))
@@ -350,6 +377,43 @@ mod tests {
             state: RemoteState::default(),
         };
         assert!(encode(&m).unwrap().len() < 600);
+    }
+
+    /// Everything filled in with the longest realistic values must still fit
+    /// in one message, or the other PC would silently stop getting updates.
+    #[test]
+    fn full_state_message_fits() {
+        let id = "{0.0.1.00000000}.{12345678-1234-1234-1234-123456789012}";
+        let m = RemoteMsg::State {
+            state: RemoteState {
+                capture_device: Some(id.into()),
+                render_device: Some(id.into()),
+                experiments: crate::experiments::Experiments::default().summary(),
+                version: "10.20.30+abcdef0".into(),
+                name: "X".repeat(MAX_PC_NAME),
+                stats: RemoteStats {
+                    latency_ms: -123.456_79,
+                    mic_db: -99.987_654,
+                    floor_db: -99.987_654,
+                    threshold_db: -99.987_654,
+                    underruns: u32::MAX as u64,
+                    loss_percent: 12.345_679,
+                    capture_period_ms: 2.666_666_7,
+                    render_period_ms: 2.666_666_7,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        };
+        let len = encode(&m).expect("fits").len();
+        assert!(len < MAX_BODY - 200, "only {} bytes left", MAX_BODY - len);
+    }
+
+    #[test]
+    fn pc_names_are_cleaned() {
+        assert_eq!(clean_name("  SPEL-PC\r\n"), "SPEL-PC");
+        assert_eq!(clean_name("\u{7}\t"), "");
+        assert_eq!(clean_name(&"é".repeat(99)).chars().count(), MAX_PC_NAME);
     }
 
     #[test]

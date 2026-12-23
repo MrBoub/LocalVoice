@@ -21,10 +21,11 @@ mkdir -p "$W"
 display() { [ "$1" = B ] && echo :12 || echo :11; }
 
 # Runs a command on PC $1. `env -i`: Wine 9 crashes on some inherited
-# environments ("free(): invalid pointer").
+# environments ("free(): invalid pointer"). Own host name = own COMPUTERNAME.
 pc() {
   local p=$1; shift
-  ip netns exec "pc$p" env -i HOME="$HOME" PATH="/usr/lib/wine:$PATH" LANG=C.UTF-8 \
+  ip netns exec "pc$p" unshare --uts sh -c 'hostname "$0"; exec "$@"' "SPEL-PC-$p" \
+    env -i HOME="$HOME" PATH="/usr/lib/wine:$PATH" LANG=C.UTF-8 \
     DISPLAY="$(display "$p")" WINEPREFIX="$W/wine$p" WINEDEBUG="${WINEDEBUG:--all}" \
     PULSE_SERVER="$PULSE_SERVER" PULSE_SINK="ear$p" PULSE_SOURCE="mic$p.monitor" \
     LIBGL_ALWAYS_SOFTWARE=1 "$@"
@@ -72,10 +73,17 @@ start)
       [ "${2:-}" = fresh ] && rm -rf "$d"
     fi
     pc $p setsid wine64 "$W/exe/LocalVoice.exe" >"$W/app$p.log" 2>&1 &
+  done
+  # Running = the log says so. A second start before that would race the first.
+  for p in A B; do
+    for _ in $(seq 100); do
+      "$0" log $p 2>/dev/null | grep -q 'Verbinding:' && continue 2; sleep 0.2
+    done
+    echo "PC $p did not start"; exit 1
   done ;;
 open)
   shift
-  for p in ${*:-A B}; do pc $p timeout 20 wine64 "$W/exe/LocalVoice.exe" >/dev/null 2>&1 & done ;;
+  for p in ${*:-A B}; do pc $p setsid wine64 "$W/exe/LocalVoice.exe" >/dev/null 2>&1 & done ;;
 click) DISPLAY=$(display "$2") xdotool mousemove "$3" "$4" sleep 0.2 click "${5:-1}" ;;
 shot)
   for p in A B; do import -display "$(display $p)" -window root "$W/shot$p.png"; done
@@ -86,9 +94,10 @@ talk)
     setsid bash -c "while :; do paplay --device=mic$p '$W/voice$p.wav' || sleep 1; done # lab-voice" >/dev/null 2>&1 &
   done ;;
 quiet) pkill -f lab-voice; pkill -x paplay; true ;;
-stop) for p in A B; do pc $p wineserver64 -k 2>/dev/null; done; sleep 1 ;;
+# Only the app: Wine itself stays up, so the next start takes 2 s, not 12.
+stop) pkill -f "$W/exe/LocalVoice"; sleep 0.5 ;;
 down)
-  "$0" quiet; "$0" stop; pkill -f "Xvfb :1[12]"; pkill -f "$W/pulse.pa"
+  "$0" quiet; "$0" stop; for p in A B; do pc $p wineserver64 -k; done; pkill -f "Xvfb :1[12]"; pkill -f "$W/pulse.pa"
   for p in A B; do ip netns del pc$p; done ;;
 pc) shift; pc "$@" ;;
 *) sed -n '2,17p' "$0" ;;

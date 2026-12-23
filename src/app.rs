@@ -218,6 +218,11 @@ struct Control {
     watch_sent_at: Option<Instant>,
     /// Logged "other protocol version" state.
     version_mismatch: Option<u8>,
+    /// Windows names of this PC and (stored or received) of the paired one.
+    my_name: String,
+    their_name: Option<String>,
+    /// When "Koppelen…" was clicked last, for the countdown.
+    pairing_since: Instant,
 }
 
 /// The settings the other PC can see and change (M9).
@@ -260,6 +265,9 @@ impl Control {
             remote_levels: None,
             watch_sent_at: None,
             version_mismatch: None,
+            my_name: remote::clean_name(&std::env::var("COMPUTERNAME").unwrap_or_default()),
+            their_name: None,
+            pairing_since: Instant::now(),
             engine,
             watched: Watched::default(),
             last_link: None,
@@ -421,6 +429,10 @@ impl Control {
             }
             match msg {
                 RemoteMsg::State { state } => {
+                    if !state.name.is_empty() && self.their_name.as_ref() != Some(&state.name) {
+                        self.their_name = Some(state.name.clone());
+                        self.side.emit(EngineEvent::PeerName(state.name.clone()));
+                    }
                     self.remote.get_or_insert_with(Default::default).state = state
                 }
                 RemoteMsg::Devices { devices } => {
@@ -497,6 +509,9 @@ impl Control {
                 measuring: self.engine.remote_measure_active(),
                 version: crate::VERSION.to_string(),
                 high_pass: self.local.high_pass,
+                name: self.my_name.clone(),
+                muted: st.muted,
+                no_sound: st.audio_error.is_some(),
             };
             if let Some(body) = remote::encode(&RemoteMsg::State { state }) {
                 self.engine.send_control(body);
@@ -637,7 +652,10 @@ impl Control {
                 self.local.low_latency = on;
                 self.restart_audio();
             }
-            UiCommand::StartPairing => self.engine.start_pairing(),
+            UiCommand::StartPairing => {
+                self.pairing_since = Instant::now();
+                self.engine.start_pairing();
+            }
             UiCommand::ConfirmPairing(ok) => self.engine.confirm_pairing(ok),
             UiCommand::ForgetPairing => self.engine.forget_pairing(),
             UiCommand::SetAutostart(on) => {
@@ -809,6 +827,7 @@ impl Control {
 
         if st.paired_key != self.last_paired {
             self.last_paired = st.paired_key;
+            self.their_name = None; // another PC (or none)
             if let Some(key) = st.paired_key {
                 let name = peer_name(Some(Fingerprint(fingerprint(&key))));
                 self.side.emit(EngineEvent::Paired(PairedPeer {
@@ -820,7 +839,7 @@ impl Control {
 
         let status = crate::ui_model::engine_status(
             st.link,
-            &peer_name(st.peer),
+            self.their_name.as_deref().unwrap_or(&peer_name(st.peer)),
             snap.latency_ms(),
             st.muted,
             st.audio_error.as_deref(),
@@ -829,7 +848,9 @@ impl Control {
         );
         let pairing = match &st.pairing {
             PairingUi::Idle => PairingState::Idle,
-            PairingUi::Searching => PairingState::Waiting { seconds_left: 60 },
+            PairingUi::Searching => PairingState::Waiting {
+                seconds_left: crate::ui_model::pairing_seconds_left(self.pairing_since.elapsed()),
+            },
             PairingUi::Confirm { code, fingerprint } => PairingState::Confirm(PairingPrompt {
                 code: *code,
                 peer_name: peer_name(Some(*fingerprint)),

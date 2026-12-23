@@ -307,6 +307,17 @@ impl RemoteView {
     pub fn version_differs(&self) -> bool {
         self.state.version != crate::VERSION
     }
+
+    /// Why you do not hear the other person, if that is on their side.
+    pub fn silence_reason(&self) -> Option<&'static str> {
+        if self.state.no_sound {
+            Some("De andere pc heeft geen geluid: microfoon of koptelefoon werkt daar niet.")
+        } else if self.state.muted {
+            Some("De ander heeft de microfoon gedempt.")
+        } else {
+            None
+        }
+    }
 }
 
 impl Default for UiSnapshot {
@@ -342,6 +353,9 @@ pub enum EngineEvent {
     /// The other PC changed one of our settings (allowed by the user): the UI
     /// applies it exactly like a local change, so it is saved and shown.
     RemoteSet(crate::remote::RemoteSet),
+    /// The Windows name of the paired PC became known or changed: replaces
+    /// the placeholder name in `config.toml`.
+    PeerName(String),
     /// Pairing confirmed on both sides: the UI stores this in `config.toml`.
     Paired(PairedPeer),
     /// LocalVoice was started a second time: show the settings window.
@@ -521,6 +535,12 @@ pub fn engine_status(
         (None, Some(n)) => EngineStatus::Problem(n.into()),
         (None, None) => EngineStatus::Searching,
     }
+}
+
+/// Seconds left in the 60 s pairing window (at least 1 while it is open).
+pub fn pairing_seconds_left(elapsed: std::time::Duration) -> u32 {
+    let window = crate::link::LinkConfig::default().pairing_window;
+    (window.saturating_sub(elapsed).as_secs_f32().ceil() as u32).max(1)
 }
 
 /// Dutch text for a sound device that does not open ("Capture: ..." /
@@ -1256,5 +1276,38 @@ mod tests {
             EngineStatus::Problem("melding".into())
         );
         assert_eq!(st(Searching, None, None, None), EngineStatus::Searching);
+    }
+
+    #[test]
+    fn pairing_counts_down() {
+        use std::time::Duration;
+        let left = |ms| pairing_seconds_left(Duration::from_millis(ms));
+        assert_eq!(
+            (left(0), left(1), left(1_000), left(30_500)),
+            (60, 60, 59, 30)
+        );
+        assert_eq!((left(59_900), left(60_000), left(99_000)), (1, 1, 1));
+    }
+
+    #[test]
+    fn says_why_the_other_person_is_silent() {
+        let view = |muted, no_sound| RemoteView {
+            state: crate::remote::RemoteState {
+                muted,
+                no_sound,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert_eq!(view(false, false).silence_reason(), None);
+        assert!(view(true, false)
+            .silence_reason()
+            .unwrap()
+            .contains("gedempt"));
+        // Broken sound explains more than the mute switch.
+        assert!(view(true, true)
+            .silence_reason()
+            .unwrap()
+            .contains("geen geluid"));
     }
 }

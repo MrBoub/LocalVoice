@@ -7,7 +7,7 @@
 - The user went to sleep right after asking: no questions, decisions are recorded here.
 
 ---
-### 01:55 B1–B3 — Wine-lab, survive missing devices, second start → done
+### 01:51 B1–B3 — Wine-lab, survive missing devices, second start → done
 - Change: the real Windows exe now runs on two virtual PCs (`tools/wine-lab`). It found two bugs at once: the app quit when a sound device did not open at start, and a second start did nothing. Both fixed; "no sound" is now shown even while connected.
 - Evidence: `tests/audio_retry.rs` (2), `no_sound_is_a_problem_even_while_connected`; lab: pairing by clicking, code equal on both, connected. Lint both targets ok, lib 217, integration 4 files ok.
 - Next: B4 (seen in the lab: loud double talk closes both gates).

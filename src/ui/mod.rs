@@ -420,6 +420,16 @@ impl Shell {
                 }
                 EngineEvent::Notice(text) => self.notice = Some((text, Instant::now())),
                 EngineEvent::RemoteSet(change) => self.apply_remote(change),
+                EngineEvent::PeerName(name) => {
+                    let known = self.config.paired_peer.as_ref().map(|p| &p.display_name);
+                    if known.is_some_and(|k| *k != name) {
+                        self.edit_config(|c| {
+                            if let Some(p) = &mut c.paired_peer {
+                                p.display_name = name;
+                            }
+                        });
+                    }
+                }
                 EngineEvent::ShowWindow => self.request_open_settings(),
             }
         }
@@ -474,6 +484,14 @@ impl Shell {
         }
         if let Some((n, _)) = &self.notice {
             warnings.push(n.clone());
+        }
+        if let Some(why) = self
+            .snapshot
+            .remote
+            .as_ref()
+            .and_then(|r| r.silence_reason())
+        {
+            warnings.push(why.into());
         }
         if self.snapshot.measuring_here {
             warnings.push(ui_model::MEASURING_HERE.into());
