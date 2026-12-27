@@ -6,8 +6,8 @@ until = "10:00"
 timezone = "Europe/Amsterdam"
 wrap_up_minutes = 45
 heartbeat_minutes = 60
-branch = "claude/nightly-2026-11-18"   # one branch with everything new (user's choice), PR #11
-base = "claude/upbeat-franklin-bmwcnm"
+branch = "claude/nightly-{date}"
+base = "main"
 state_dir = "docs/nightly/{date}"
 pr = "draft"
 notify = true
@@ -31,7 +31,7 @@ bench = "cargo run --release --bin LocalVoiceCli -- --model"
 [focus]
 priorities = ["latency", "stability", "ux"]
 avoid = ["releases", "weakening tests or thresholds"]
-notes = "PC1: wired headset, ~3 ms periods. PC2: Arctis Nova 5 (USB Audio 1.0, 10 ms shared). Same room, wired LAN. One user is not technical."
+notes = "PC1: wired headset, ~3 ms periods. PC2: Arctis Nova 5 (USB Audio 1.0, 10 ms shared). Same room, wired LAN."
 
 [rules]
 behavior_changes = "behind_flag"  # latency/audio experiments; bug fixes with a regression test are allowed in default behaviour

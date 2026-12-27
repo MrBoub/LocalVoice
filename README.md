@@ -1,5 +1,9 @@
 # LocalVoice
 
+> **In English:** LocalVoice is a tiny voice link between two Windows PCs on the same wired network, for two people who game in the same room with headsets on. Audio goes straight from one PC to the other over UDP, encrypted, in 1 ms frames. No server and no account. It is written in Rust (WASAPI, Noise protocol, own jitter buffer and clock drift control). The app and most of the documentation are in Dutch; code comments are in English.
+
+> **Hobbyproject.** Gemaakt voor eigen gebruik, grotendeels geschreven met Claude Code, en zonder garantie of ondersteuning. De versleuteling gebruikt bestaande bibliotheken (Noise via `snow`), maar geen beveiligingsexpert heeft het geheel gecontroleerd. Gebruik het alleen op een netwerk dat je vertrouwt.
+
 Doodsimpele, (bijna) zero-latency voice-verbinding tussen twee Windows-pc's in dezelfde kamer, via het lokale netwerk. Bedoeld om samen te gamen terwijl je allebei in Discord zit: elkaar muten in Discord, direct met elkaar praten via LocalVoice.
 
 - **Latency-doel:** ~20–30 ms mond→oor (shared mode), ~10 ms in lage-latency modus
@@ -13,12 +17,12 @@ Volledig ontwerp: [`spec-localvoice.md`](spec-localvoice.md).
 | Milestone | Wat | Status |
 |---|---|---|
 | M0 | Skeleton + CI | ✅ |
-| M1 | Lokale loopback (WASAPI) | 🧪 te testen op hardware |
+| M1 | Lokale loopback (WASAPI) | ✅ gebruikt op hardware |
 | M2 | Jitterbuffer + klokdrift | ✅ simulatie / 🧪 hardware |
 | M3 | Discovery + herstel na slaapstand/IP-wissel | ✅ zelftest / 🧪 hardware |
-| M4 | Koppelen (code) + versleuteling | ✅ zelftest / 🧪 hardware |
+| M4 | Koppelen (code) + versleuteling | ✅ zelftest en hardware |
 | M5 | Tray, sneltoets, instellingen | ✅ end-to-end in de Wine-lab (`tools/wine-lab`) / 🧪 hardware |
-| M6 | Noise gate + slimme demping | ✅ unit tests / 🧪 hardware |
+| M6 | Noise gate + slimme demping | ✅ unit tests en hardware |
 | M7 | Device hot-swap + firewall-helper | 🧪 alleen type-gecheckt |
 | M8 | Lage-latency modus, autostart | ✅ exclusive getest op hardware / 🧪 autostart |
 | M9 | Instellingen van de andere pc op afstand | ✅ unit + integratietest / 🧪 hardware |
@@ -27,7 +31,7 @@ Volledig ontwerp: [`spec-localvoice.md`](spec-localvoice.md).
 
 ## Downloaden
 
-Elke push bouwt `LocalVoice.exe` op een Windows-runner: **Actions → laatste CI-run → Artifacts → LocalVoice**.
+Elke push bouwt `LocalVoice.exe` op een Windows-runner: **Actions → laatste CI-run → Artifacts → LocalVoice** (je moet daarvoor bij GitHub zijn ingelogd).
 
 De exe is niet ondertekend. Windows SmartScreen toont bij de eerste start "Windows heeft uw pc beschermd" → **Meer info → Toch uitvoeren**.
 
@@ -134,3 +138,9 @@ src/
     convert.rs       apparaatformaat <-> mono i16
     loopback.rs      --loopback (Windows)
 ```
+
+## Licentie
+
+LocalVoice valt onder de [MIT-licentie](LICENSE). De bibliotheken en lettertypen in de exe hebben hun eigen, vergelijkbare licenties; de teksten staan in [`THIRD-PARTY-LICENSES.txt`](THIRD-PARTY-LICENSES.txt). Dat bestand vernieuw je na een wijziging in `Cargo.lock` met `python3 tools/third_party_licenses.py`. Geef je de exe door, geef dan beide bestanden mee.
+
+LocalVoice heeft geen band met Discord, SteelSeries of Microsoft; die namen staan er alleen om uit te leggen waar het mee samenwerkt.

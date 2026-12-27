@@ -2,9 +2,9 @@
 
 - **Started:** 01:35 CET · **Wrap-up at:** 09:15 · **Deadline:** 10:00
 - **Branch:** `claude/nightly-2026-11-18` (continued: the user wants one branch with everything) @ `978cea8`, draft PR 11
-- **Triggers:** heartbeat `trig_01AJ5sJBVuJZ4NZFym8BQ2dr` (hourly at :23) · wrap-up `trig_016n6w2VHz8zpyNCrjLmAssH` (09:15)
+- **Triggers:** heartbeat hourly at :23 · wrap-up 09:15
 - **Baseline:** fmt ok · clippy Windows ok (66 s) · lib 216 passed (76 s) · level_meter 3, remote_control 1, udp_path 1 (3 s) · harness 1 (110 s) · roundtrip 5 (30 s)
-- The user went to sleep right after asking: no questions, decisions are recorded here.
+- Unattended run: no questions, decisions are recorded here.
 
 ---
 ### 01:51 B1–B3 — Wine-lab, survive missing devices, second start → done
