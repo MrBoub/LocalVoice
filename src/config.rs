@@ -75,6 +75,11 @@ pub struct Config {
     pub paired_peer: Option<PairedPeer>,
     /// "Andere pc mag mijn instellingen wijzigen" (remote settings, M9).
     pub allow_remote_control: bool,
+    /// Experiment toggles (`[experiments]`), all off by default.
+    pub experiments: crate::experiments::Experiments,
+    /// "Bromfilter": high-pass the microphone at ~90 Hz (on by default;
+    /// files from older versions get it too).
+    pub high_pass: bool,
 }
 
 impl Default for Config {
@@ -89,6 +94,8 @@ impl Default for Config {
             start_with_windows: false,
             paired_peer: None,
             allow_remote_control: true,
+            experiments: Default::default(),
+            high_pass: true,
         }
     }
 }
@@ -428,6 +435,26 @@ impl HotkeyKey {
         })
     }
 
+    /// The key with this Windows virtual-key code, if it can be a hotkey.
+    pub fn from_vk(vk: u16) -> Option<HotkeyKey> {
+        Some(match vk {
+            0x41..=0x5A => HotkeyKey::Letter(vk as u8 as char),
+            0x30..=0x39 => HotkeyKey::Digit(vk as u8 as char),
+            0x70..=0x87 => HotkeyKey::F((vk - 0x70 + 1) as u8),
+            0x60..=0x69 => HotkeyKey::Numpad((vk - 0x60) as u8),
+            0x20 => HotkeyKey::Space,
+            0x13 => HotkeyKey::Pause,
+            0x2D => HotkeyKey::Insert,
+            0x2E => HotkeyKey::Delete,
+            0x24 => HotkeyKey::Home,
+            0x23 => HotkeyKey::End,
+            0x21 => HotkeyKey::PageUp,
+            0x22 => HotkeyKey::PageDown,
+            0x91 => HotkeyKey::ScrollLock,
+            _ => return None,
+        })
+    }
+
     /// W3C `KeyboardEvent.code` name ("KeyM", "Digit5", "F9", "Numpad7",
     /// "PageDown"...), as used by the `keyboard-types` / `global-hotkey` crates.
     pub fn w3c_code(self) -> String {
@@ -464,6 +491,64 @@ impl fmt::Display for HotkeyKey {
             HotkeyKey::PageDown => f.write_str("PageDown"),
             HotkeyKey::ScrollLock => f.write_str("ScrollLock"),
         }
+    }
+}
+
+/// Result of one [`HotkeyRecorder::step`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Recorded {
+    /// Nothing (complete) pressed yet.
+    Waiting,
+    /// Esc.
+    Cancelled,
+    /// Pressed and released: this combination, or why it cannot be used.
+    Done(Result<Hotkey, HotkeyError>),
+}
+
+/// "Druk op de toetsen": finds out which combination is pressed. It is only
+/// reported once the main key is released; registering it while it is held
+/// would let the key repeat toggle the mute right away.
+#[derive(Debug, Clone, Default)]
+pub struct HotkeyRecorder {
+    /// All keys have been up since recording began (it may have been started
+    /// with the space bar).
+    armed: bool,
+    pressed: Option<(u16, Hotkey)>,
+}
+
+impl HotkeyRecorder {
+    /// Call often (every frame). `down` tells whether a virtual key is down.
+    pub fn step(&mut self, down: impl Fn(u16) -> bool) -> Recorded {
+        const ESC: u16 = 0x1B;
+        if down(ESC) {
+            return Recorded::Cancelled;
+        }
+        if let Some((vk, hk)) = self.pressed {
+            if down(vk) {
+                return Recorded::Waiting;
+            }
+            self.pressed = None;
+            // The parser holds the rules (which keys need Ctrl/Alt/Win).
+            return Recorded::Done(hk.to_string().parse());
+        }
+        let key = (0x08..=0x91)
+            .filter(|&vk| down(vk))
+            .find_map(|vk| HotkeyKey::from_vk(vk).map(|k| (vk, k)));
+        match key {
+            None => self.armed = true,
+            Some((vk, key)) if self.armed => {
+                let hk = Hotkey {
+                    ctrl: down(0x11),
+                    alt: down(0x12),
+                    shift: down(0x10),
+                    win: down(0x5B) || down(0x5C),
+                    key,
+                };
+                self.pressed = Some((vk, hk));
+            }
+            Some(_) => {}
+        }
+        Recorded::Waiting
     }
 }
 
@@ -570,6 +655,8 @@ mod tests {
                 display_name: "SPEL-PC \"2\"".into(),
             }),
             allow_remote_control: false,
+            experiments: Default::default(),
+            high_pass: false,
         }
     }
 
@@ -606,6 +693,10 @@ mod tests {
         let (c, _) = Config::from_toml("volume = 0.5\nunknown_future_key = 3\n").unwrap();
         assert_eq!(c.volume, 0.5);
         assert_eq!(c.hotkey, DEFAULT_HOTKEY);
+        // A file from before the "Bromfilter" setting gets it switched on.
+        assert!(c.high_pass);
+        let (c, _) = Config::from_toml("high_pass = false\n").unwrap();
+        assert!(!c.high_pass);
     }
 
     #[test]
@@ -868,5 +959,41 @@ mod tests {
         // Errors render as Dutch text without panicking.
         assert!(NeedsModifier("M".into()).to_string().contains("Ctrl"));
         assert!("Ctrl+é".parse::<Hotkey>().is_err());
+    }
+
+    #[test]
+    fn every_hotkey_key_has_its_virtual_key() {
+        let keys: Vec<HotkeyKey> = (0..256).filter_map(HotkeyKey::from_vk).collect();
+        // 26 letters, 10 digits, 24 F-keys, 10 numpad, 9 others.
+        assert_eq!(keys.len(), 79);
+        for k in keys {
+            assert_eq!(HotkeyKey::parse(&k.to_string()), Some(k));
+        }
+    }
+
+    #[test]
+    fn recording_a_hotkey() {
+        let mut r = HotkeyRecorder::default();
+        let mut step = |keys: &[u16]| r.step(|vk| keys.contains(&vk));
+        let (ctrl, alt, m) = (0x11, 0x12, 0x4D);
+        // Started with the space bar: that one does not count.
+        assert_eq!(step(&[0x20]), Recorded::Waiting);
+        assert_eq!(step(&[]), Recorded::Waiting);
+        assert_eq!(step(&[ctrl]), Recorded::Waiting);
+        assert_eq!(step(&[ctrl, alt, m]), Recorded::Waiting);
+        // Modifiers released first is fine; done when M goes up.
+        assert_eq!(step(&[m]), Recorded::Waiting);
+        assert_eq!(step(&[]), Recorded::Done(Ok(Hotkey::default())));
+        // Numpad and Pause on their own; a letter needs a modifier.
+        assert_eq!(step(&[0x67]), Recorded::Waiting);
+        assert_eq!(step(&[]), Recorded::Done("Numpad7".parse()));
+        assert_eq!(step(&[0x13]), Recorded::Waiting);
+        assert_eq!(step(&[]), Recorded::Done("Pause".parse()));
+        assert_eq!(step(&[m]), Recorded::Waiting);
+        assert_eq!(
+            step(&[]),
+            Recorded::Done(Err(HotkeyError::NeedsModifier("M".into())))
+        );
+        assert_eq!(step(&[ctrl, 0x1B]), Recorded::Cancelled);
     }
 }

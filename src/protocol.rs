@@ -299,6 +299,20 @@ pub fn decode_audio_plain(plain: &[u8], frame: &mut Frame) -> Option<(u64, u16)>
     Some((seq, period))
 }
 
+/// Recognises a discovery beacon from a LocalVoice build with *another*
+/// protocol version, so the app can say "werk beide pc's bij" instead of
+/// searching forever. Returns that version.
+///
+/// Relies on the one layout rule every version keeps: byte 0 is the version,
+/// byte 1 the packet type (discovery = 0x01) and the payload starts with
+/// [`BEACON_MAGIC`]. Never allocates.
+pub fn foreign_beacon_version(datagram: &[u8]) -> Option<u8> {
+    let v = *datagram.first()?;
+    let is_beacon = datagram.get(1) == Some(&(PacketType::Discovery as u8))
+        && datagram.get(HEADER_LEN..HEADER_LEN + 4) == Some(&BEACON_MAGIC[..]);
+    (is_beacon && v != PROTOCOL_VERSION && v != 0).then_some(v)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -325,6 +339,30 @@ mod tests {
         }
         assert_eq!(BEACON_PACKET_LEN, 26);
         assert_eq!(Fingerprint([0xab; 8]).to_string(), "abababababababab");
+    }
+
+    #[test]
+    fn foreign_beacons_are_recognised() {
+        let mut good = [0u8; BEACON_PACKET_LEN];
+        sample_beacon().encode(&mut good);
+        assert_eq!(foreign_beacon_version(&good), None, "own version");
+        let mut old = good;
+        old[0] = 1;
+        assert_eq!(foreign_beacon_version(&old), Some(1));
+        let mut new = good;
+        new[0] = PROTOCOL_VERSION + 1;
+        new[HEADER_LEN + 4] = PROTOCOL_VERSION + 1;
+        assert_eq!(foreign_beacon_version(&new), Some(PROTOCOL_VERSION + 1));
+        // Not a beacon: other type, no magic, too short, junk.
+        let mut audio = old;
+        audio[1] = PacketType::Audio as u8;
+        assert_eq!(foreign_beacon_version(&audio), None);
+        let mut nomagic = old;
+        nomagic[HEADER_LEN] = b'X';
+        assert_eq!(foreign_beacon_version(&nomagic), None);
+        assert_eq!(foreign_beacon_version(&old[..HEADER_LEN + 2]), None);
+        assert_eq!(foreign_beacon_version(&[]), None);
+        assert_eq!(foreign_beacon_version(&[0x55; 40]), None);
     }
 
     #[test]

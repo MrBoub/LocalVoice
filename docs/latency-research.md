@@ -153,6 +153,42 @@ De veldlogs tonen bijna-lege dips en een headroom van 4–10 ms. Het +radio-mode
 Elke underrun is een hoorbaar gaatje. 3,5 ms winnen voor 12× zoveel gaatjes is geen goede ruil. De headroom doet hier wat hij moet doen: een radio-gat van 10 ms is alleen op te vangen met ~10 ms reserve. Beter, maar nog niet gebouwd:
 
 * **Statistiek in plaats van integreren:** zet de headroom op bijvoorbeeld het op-één-na-grootste tekort van de laatste 5 minuten. Eén losse dip kost dan geen blijvende latency, en herhaalde dips wel. Of dat wint, hangt af van hoe vaak de gaten in het echt voorkomen. **Eerst meten:** de log telt dips en underruns met tijdstip, dus een sessie van een uur laat de echte verdeling zien.
+
+  **Update 2026-12-23: de app rekent dit nu zelf uit.** Tijdens een gewoon gesprek loopt een schaduwberekening mee van wat experiment `stat_headroom` met dezelfde dips gedaan zou hebben. Na het gesprek staat in de log (en in het venster) hoeveel ms dat had gescheeld en hoeveel tikjes het had gekost. Getoetst in het model door het experiment echt aan te zetten (3 × 1 uur per rij):
+
+  | Gat gemiddeld elke | Capture → render | Reserve nu | Winst voorspeld / echt | Tikjes nu → voorspeld / echt |
+  |---|---|---|---|---|
+  | 2 s, tot 15 ms | 10 → 3 ms excl. | 17,2 ms | 2,9 / 2,5 ms | 11 → 24 / 22 |
+  | 2 s, tot 15 ms | 3 → 10 ms | 8,2 ms | 0,9 / 0,5 ms | 6 → 21 / 24 |
+  | 30 s, tot 10 ms | 10 → 3 ms excl. | 6,7 ms | 0,5 / 0,3 ms | 3 → 11 / 12 |
+  | 30 s, tot 10 ms | 3 → 10 ms | 4,8 ms | 2,1 / 1,7 ms | 12 → 49 / 47 |
+  | 120 s, tot 15 ms | 10 → 3 ms excl. | 14,1 ms | 6,7 / 8,5 ms | 19 → 39 / 45 |
+  | 120 s, tot 15 ms | 3 → 10 ms | 7,0 ms | 5,0 / 4,9 ms | 9 → 35 / 34 |
+  | 600 s, tot 15 ms | 10 → 3 ms excl. | 5,7 ms | 4,9 / 5,0 ms | 10 → 13 / 13 |
+  | 600 s, tot 15 ms | 3 → 10 ms | 2,0 ms | 1,8 / 1,8 ms | 6 → 10 / 10 |
+
+  **Fout gevonden (2026-12-23):** na een underrun voegde de regelaar bij het volgende meetvenster nog eens 1–2 ms stilte in, terwijl de underrun de buffer al had bijgevuld. Een tweede gaatje dus. Weggehaald. Model, 4 soorten gaten × 2 apparaatcombinaties × 3 × 0,5 uur: vertraging gelijk (gem. 30,9 → 31,0 ms), underruns 66 → 63, ingevoegde stilte 214 → 82 ms. Met `stat_headroom`: underruns 142 → 139, stilte 412 → 140 ms. Ook de +1 ms reserve weglaten die erbij hoort geeft 0,7 ms winst maar 80 underruns; dat is niet gedaan.
+
+  **Experiment `lean_reserve` (2026-12-23).** Als een gat toch wordt opgevuld met de voortzetting van de stem (`conceal_pitch`), hoeft de reserve niet elk gat te dekken. De reserve is dan wat de op-tien-na-ergste halve seconde van de laatste 5 minuten nodig had. Ook de vaste marge voor het moment waarop een zendblok en een render-event van volgorde wisselen (de kleinste van de twee perioden, 3 ms bij deze pc's) vervalt: wat dat echt kost komt vanzelf in dezelfde statistiek terecht. Losse dips vullen de buffer niet meer, en wat te veel is wordt naadloos weggehaald. Model, gaten tot 15 ms, 2 × 29 minuten:
+
+  | Capture → render | Gat gemiddeld elke | Vertraging gem. nu → `lean_reserve` | Gaten per uur nu → dan |
+  |---|---|---|---|
+  | 3 → 3 ms excl. (Nova-mic naar PC1) | geen | 12,5 → 10,6 ms | 0 → 26 van 1 ms |
+  | | 120 s | 23,2 → 11,2 ms | 6 → 49 |
+  | | 30 s | 24,3 → 13,7 ms | 3 → 111 |
+  | | 2 s | 26,7 → 24,3 ms | 3 → 54 |
+  | 3 → 10 ms gedeeld (PC1 naar de Nova) | geen | 19,9 → 16,9 ms | 0 → 0 |
+  | | 120 s | 28,9 → 17,5 ms | 7 → 24 |
+  | | 30 s | 28,0 → 18,2 ms | 6 → 78 |
+  | | 2 s | 32,8 → 28,0 ms | 1 → 107 |
+  | 10 → 3 ms excl. | geen | 20,2 → 17,5 ms | 0 → 0 |
+  | | 120 s | 32,9 → 18,6 ms | 8 → 34 |
+  | | 30 s | 35,9 → 21,5 ms | 7 → 108 |
+  | | 2 s | 38,7 → 36,2 ms | 3 → 70 |
+
+  Bij 7 × 3 uur klokdrift zonder radiogaten: 0 tot 7 gaten per uur. De app voorspelt ook van dit experiment wat het in een echt gesprek zou schelen (model, winst voorspeld / echt: 6,4 / 7,3, 11,2 / 10,8 en 3,0 / 3,0 ms; gaten 42 / 45, 13 / 11 en 0 / 0). Hoorbaarheid, gemeten op nagebootste spraak: klankverschil rond een gat 13,0 tot 15,1 dB (126 gaten); gewone spraak 10,7 dB, een gat met stilte 48,8 dB. Dus bijna, niet helemaal, weg. Niemand heeft er nog naar geluisterd.
+
+  Lees: bij zeldzame gaten is het pure winst (5 ms voor 1 extra tikje per uur), bij gaten elke halve minuut niet.
 * **Bron aanpakken:** het gat zit in de radio van de *mic*. Een korter USB-pad (dongle aan een voorpoort of verlengkabel, zodat de dongle vrij zicht heeft op de headset, weg van USB 3-poorten vanwege 2,4 GHz-storing) helpt waarschijnlijk meer dan elke buffer-truc.
 
 ### G. Fase-bewuste jitterbuffer (analyse, niet gebouwd)
@@ -233,3 +269,46 @@ Alle tikjes en gaten vallen in runs waarin de VM threads 7+ ms te laat wekte. He
 * **Mergen en in het veld controleren:** D en E. Beide zijn zelfherstellend en met één constante terug te zetten. Ze leveren samen 2,5 ms op PC2 en 1 ms op PC1.
 * **Niet doen:** snellere headroom-afbouw (F). Eerst een uur aan veldlog verzamelen over hoe vaak de radio-gaten voorkomen.
 * **Grootste volgende stap:** PC2's koptelefoon onder de 10 ms shared mode krijgen (A). Dat is goed voor ~25 ms, meer dan al het bovenstaande samen.
+
+- **De klokregelaar liep weg bij regelmatige haperingen (gevonden en hersteld 2026-12-23, standaardgedrag).** Gezien in de duurproef met de echte exe: geen klokverschil, toch elke minuut zo'n 50 ms geluid weggegooid. De regelaar stuurde op de laagste buffervulling van de laatste 2 s. Elke hapering telde dus als "te weinig voorraad", terwijl de headroom daar juist voor is. Omgekeerd telde "veel te veel voorraad" (meer dan 5 ms) niet mee, omdat dan frames worden weggegooid. Zo liep hij naar -1000 ppm: hij maakte zelf extra geluid en gooide dat weer weg. Nu stuurt hij op de op-twee-na-laagste vulling; alleen het deel van een dip dat dieper is dan de headroom telt nog. Zonder headroom verandert er niets. Model, 4 × 29 minuten:
+
+  | Situatie (3 → 3 ms excl.) | Vertraging gem. | 99 % onder | Weggegooid per uur | Gaten per uur |
+  |---|---|---|---|---|
+  | geen haperingen | 12,2 → 12,2 ms | 13,6 → 13,6 ms | 0 → 0 | 0 → 0 |
+  | radiogat tot 15 ms, elke 5 s | 26,6 → 24,9 ms | 31,9 → 27,0 ms | 1316 → 0 ms | 3 → 1 |
+  | threads tot 15 ms te laat, elke 2 s | 27,5 → 25,0 ms | 35,1 → 27,3 ms | 2770 → 0 ms | 3 → 1 |
+  | threads tot 30 ms te laat, elke 10 s | 34,8 → 32,3 ms | 40,5 → 38,5 ms | 744 → 127 ms | **37 → 69** |
+
+  De laatste regel is de keerzijde: haperingen langer dan de maximale headroom (20 ms) werden soms toevallig opgevangen door de te volle buffer. Het experiment `robust_trough` (een zwakkere vorm hiervan) is vervallen.
+
+  Op nagebootste spraak met een radiogat elke 2 s maakte dit het grootste hoorbare verschil: 829 hoorbare sprongen per uur → 3 (elke weggegooide frame is een sprong in het geluid).
+
+- **Sneller hersteld na een hapering (2026-12-23, standaardgedrag).** Staat een pc of het netwerk even stil (level laden, uit slaapstand), dan komt alles daarna in één keer aan en is de buffer te vol. Dat werd pas na 2 s opgemerkt en in doorlopende spraak na nog eens 2 s weggegooid. Meer dan 20 ms te veel gedurende een heel meetvenster geldt nu direct als achterstand: na 0,5 s (in een pauze) tot 1,0 s weg, was 2,0 tot 4,0 s.
+
+- **Onderbrekingen beginnen zonder tik (2026-12-23, standaardgedrag).** Bij een verloren pakket, een lege buffer of ingevoegde stilte werd het vorige stukje herhaald vanaf het begin, terwijl het uitdoofde. Dat gaf aan het begin een sprong van ruim de helft van de volle uitslag. Nu speelt het achterstevoren, dus precies aansluitend. Grootste stap in een toon van 9000: 10574 → 314 (de toon zelf: 247). Bij weggegooide frames komt er een overgang van 1 ms: 2350 → 474. Het gat zelf blijft hoorbaar; daarvoor is `conceal_pitch`.
+
+- **Alles aan, door de hele keten (2026-12-23, `tests/harness.rs`).** Echte engines, threads en UDP, gesimuleerde geluidskaarten, mediaan van 9 à 10 tonen, 0 tikjes en 0 gaten:
+
+  | Scenario | Alles uit | Alle experimenten aan (zonder `short_clicks`) |
+  |---|---|---|
+  | jullie pc's: PC1 → PC2 (3 → 10 ms gedeeld) | 20,6 ms | 17,3 ms |
+  | jullie pc's: PC2 → PC1 (3 → 3 ms excl.) | 15,0 ms | 10,9 ms |
+  | 10 ms ↔ 10 ms gedeeld | 34,1 ms | 24,4 / 24,0 ms |
+  | 2,67 ms ↔ 2,67 ms | 13,3 ms | 11,2 / 10,3 ms |
+
+  Hier zit de winst in `lean_reserve`; de `nova_*`-experimenten doen iets met echte Windows-apparaten en tellen in deze test niet mee. Met `short_clicks` aan vindt deze test zijn tonen niet: hij zoekt een begin dat binnen 1 ms van stil naar luid gaat, en die fade-in duurt dan met opzet 10 ms. De rondetijdmeting in de app gaat om de gate heen en werkt wel (`tests/roundtrip.rs`, alles aan: 5 van 5).
+
+- **Vóór en na de nacht van 23-12-2026.** Hetzelfde model en dezelfde opstelling als bij de gebruiker, met de code van `978cea8` (vóór) en van nu. Klokverschil 60 ppm, per regel 4 x een half uur; "hapert" = de microfoon levert tot 15 ms te laat. Gemiddelde vertraging, met tussen haakjes de gaten per uur:
+
+  | Richting | Microfoon | Vóór | Nu, standaard | Nu, met `lean_reserve` |
+  |---|---|---|---|---|
+  | PC1 → PC2 | hapert niet | 19,9 ms (0) | 19,9 ms (0) | 16,8 ms (0) |
+  | | elke 60 s | 28,6 ms (7) | 28,2 ms (6) | 17,6 ms (40) |
+  | | elke 5 s | 31,7 ms (4) | 30,9 ms (3) | 25,4 ms (102) |
+  | | elke 2 s | 33,4 ms (4) | 32,4 ms (3) | 28,0 ms (104) |
+  | PC2 → PC1 | hapert niet | 12,5 ms (0) | 12,5 ms (0) | 10,1 ms (17) |
+  | | elke 60 s | 23,5 ms (5) | 22,8 ms (5) | 11,2 ms (66) |
+  | | elke 5 s | 27,1 ms (2) | 25,2 ms (0) | 22,1 ms (108) |
+  | | elke 2 s | 28,7 ms (1) | 26,8 ms (2) | 24,3 ms (57) |
+
+  De gaten van `lean_reserve` worden opgevuld met stem; die van de andere kolommen zijn stilte. Niet in deze tabel: na elke herstart van het geluid op de ene pc hield de andere tot 20 ms extra vertraging over (buffer 4,0 → 21,9 ms na 0,8 s stilte). Dat is nu 0.

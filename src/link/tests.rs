@@ -443,6 +443,38 @@ fn beacon_from_new_address_only_probes_a_live_session() {
     );
 }
 
+/// Both PCs on two networks (say a direct cable and the normal LAN): beacons
+/// arrive from both addresses. The session must stay put, and move only when
+/// the first network goes away.
+#[test]
+fn a_second_network_does_not_disturb_the_session() {
+    let mut l = paired_link();
+    connect(&mut l, 0, addr(2));
+    let mut acts = Vec::new();
+    for t in (0..20_000).step_by(10) {
+        if t % 1000 == 0 && t < 10_000 {
+            l.on_beacon(ms(t), addr(2), &beacon(PEER, false));
+        }
+        if t % 1000 == 20 {
+            l.on_beacon(ms(t), addr(3), &beacon(PEER, false));
+        }
+        if t % 100 == 0 {
+            l.on_packet_from_peer(ms(t), addr(2));
+        }
+        acts.extend(l.poll(ms(t)).into_iter().map(|a| (t, a)));
+    }
+    let tries = handshakes(&acts);
+    assert!(
+        tries.iter().all(|(t, ..)| *t >= 10_000),
+        "probed a healthy session: {tries:?}"
+    );
+    // Last beacon from .2 at 9 s: tried at .3 within 2 s of it.
+    assert_eq!(
+        tries.first().map(|(t, a, _)| (*t, *a)),
+        Some((11_020, addr(3)))
+    );
+}
+
 #[test]
 fn responder_does_not_probe() {
     let mut l = Link::new(ms(0), PEER);

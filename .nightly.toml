@@ -1,0 +1,40 @@
+# Configuration for the `nachtrun` skill (derived from CI, spec-nightly.md and
+# the rules agreed for the run of 2026-11-18).
+
+[run]
+until = "10:00"
+timezone = "Europe/Amsterdam"
+wrap_up_minutes = 45
+heartbeat_minutes = 60
+branch = "claude/nightly-{date}"
+base = "main"
+state_dir = "docs/nightly/{date}"
+pr = "draft"
+notify = true
+language = "nl"
+max_parallel_agents = 1
+min_backlog = 5
+item_timebox_minutes = 90
+
+[commands]
+setup = ["cargo fetch"]
+build = "cargo build --release"
+lint = [
+  "cargo fmt --all -- --check",
+  "cargo clippy --all-targets -- -D warnings",
+  "cargo clippy --all-targets --target x86_64-pc-windows-msvc -- -D warnings",
+]
+test = "cargo test -- --nocapture --test-threads=1"
+test_fast = "cargo test --lib"
+bench = "cargo run --release --bin LocalVoiceCli -- --model"
+
+[focus]
+priorities = ["latency", "stability", "ux"]
+avoid = ["releases", "weakening tests or thresholds"]
+notes = "PC1: wired headset, ~3 ms periods. PC2: Arctis Nova 5 (USB Audio 1.0, 10 ms shared). Same room, wired LAN."
+
+[rules]
+behavior_changes = "behind_flag"  # latency/audio experiments; bug fixes with a regression test are allowed in default behaviour
+new_dependencies = "pinned =x.y.z, MIT/Apache/BSD licence, released >= 14 days ago, no build script that downloads"
+protocol_or_schema_changes = true # both PCs are always updated together
+forbidden_paths = [".github/workflows/", ".env", "secrets/"]

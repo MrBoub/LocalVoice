@@ -36,7 +36,7 @@ PC A (start)                                   PC B (gemeten)
 rondetijd = A→B (software + radio uit) + B→A (radio mic + software)
 ```
 
-- **Starten:** met de knop in het instellingenvenster op A. De gebruiker van B houdt de microfoon van haar headset tegen haar eigen oorschelp.
+- **Starten:** met de knop in het instellingenvenster op A. De gebruiker van B houdt de microfoon van de headset tegen de eigen oorschelp.
 - **Meting:** 5 chirps (logaritmische sweep, ~200 ms) met pauzes. A berekent de vertraging per chirp met kruiscorrelatie en toont de mediaan, de spreiding en een kwaliteitslabel. "Onbetrouwbaar" verschijnt bij een zwakke correlatiepiek of een spreiding van meer dan 2 ms.
 - **Gate op B:** bericht `measure_start` / `measure_stop` over het versleutelde control-kanaal. Dit mag alleen als op B het vinkje "Andere pc mag wijzigen" aanstaat (D3).
   - De gate staat **alleen open zolang er chirps klinken, maximaal 10 s**. Daarna sluit hij altijd, ook bij verbindingsverlies, een crash, een audio-herstart of het afsluiten van de app.

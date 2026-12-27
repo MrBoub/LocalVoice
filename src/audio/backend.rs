@@ -105,6 +105,8 @@ pub struct WasapiBackend {
     /// "Lage-latency modus": try exclusive mode, fall back to shared mode
     /// with a notice in [`StreamInfo::notice`].
     pub low_latency: bool,
+    /// Experiment toggles that affect how devices are opened (night run).
+    pub experiments: crate::experiments::Experiments,
     /// Error that ended the last stream thread (Dutch-prefixed, for logs).
     pub last_error: Arc<std::sync::Mutex<Option<String>>>,
     /// Set when a stream ended with `AUDCLNT_E_DEVICE_INVALIDATED` /
@@ -182,8 +184,10 @@ impl WasapiBackend {
                     i.format.sample_rate, i.format.channels, i.format.sample, i.detail
                 )
             },
-            period_frames: i.period_frames,
-            buffer_frames: i.buffer_frames,
+            // At 48 kHz (identical unless an N3 experiment opened the
+            // device at another rate and resamples).
+            period_frames: i.internal_frames(i.period_frames),
+            buffer_frames: i.internal_frames(i.buffer_frames),
             low_latency: i.low_latency,
             notice,
             device_id: ep.device_id.clone(),
@@ -198,17 +202,18 @@ impl AudioBackend for WasapiBackend {
         stop: Arc<AtomicBool>,
         mut on_audio: CaptureFn,
     ) -> Result<(StreamInfo, JoinHandle<()>), String> {
-        use super::wasapi::{spawn_audio_thread_with, Direction};
+        use super::wasapi::{spawn_audio_thread_opts, Direction, NovaOptions};
         let (tx, rx) = std::sync::mpsc::channel();
         let errors = self.clone();
-        let handle = spawn_audio_thread_with(
+        let handle = spawn_audio_thread_opts(
             Direction::Capture,
             self.capture_device.clone(),
             self.low_latency,
+            NovaOptions::from_experiments(&self.experiments),
             tx,
             Self::info,
             move |ep| {
-                let period = ep.info.period_frames;
+                let period = ep.info.internal_frames(ep.info.period_frames);
                 let r = ep.run_capture(&stop, |mono| on_audio(mono, period));
                 if let Err(e) = &r {
                     errors.record(Direction::Capture, e);
@@ -227,17 +232,18 @@ impl AudioBackend for WasapiBackend {
         stop: Arc<AtomicBool>,
         mut fill: RenderFn,
     ) -> Result<(StreamInfo, JoinHandle<()>), String> {
-        use super::wasapi::{spawn_audio_thread_with, Direction};
+        use super::wasapi::{spawn_audio_thread_opts, Direction, NovaOptions};
         let (tx, rx) = std::sync::mpsc::channel();
         let errors = self.clone();
-        let handle = spawn_audio_thread_with(
+        let handle = spawn_audio_thread_opts(
             Direction::Render,
             self.render_device.clone(),
             self.low_latency,
+            NovaOptions::from_experiments(&self.experiments),
             tx,
             Self::info,
             move |ep| {
-                let period = ep.info.period_frames;
+                let period = ep.info.internal_frames(ep.info.period_frames);
                 let r = ep.run_render(&stop, |out, padding| fill(out, padding, period));
                 if let Err(e) = &r {
                     errors.record(Direction::Render, e);

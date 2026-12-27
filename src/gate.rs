@@ -36,7 +36,7 @@
 //!   `remote level × ratio` as the *predicted bleed*. While she talks, the gate
 //!   only opens when the mic is at least 8 dB above that prediction (D15). Our
 //!   own voice, centimetres from the mic, clears that easily; hers does not.
-//!   The ratio is the running median of *50 ms peaks* of mic and reference, so
+//!   The ratio is a running low quantile (30 %) of *50 ms peaks* of mic and reference, so
 //!   a reference that leads or lags the acoustic bleed by up to ~30 ms (her
 //!   voice reaches our mic through the air in ~5 ms, our headset only after
 //!   network + playout delay) is still learned correctly. Below the bleed
@@ -55,6 +55,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 /// Length of one analysis frame (5 ms, independent of the network frame).
 const FRAME_MS: u32 = 5;
+
 /// Frames per second (analysis frames are always 5 ms).
 const FRAMES_PER_SEC: f32 = (1000 / FRAME_MS) as f32;
 
@@ -71,6 +72,20 @@ const RELEASE_MS: f32 = 50.0;
 const DUCK_HOLD_MS: f32 = 20.0;
 /// Release in that case: shorter, but still a ramp (no click).
 const DUCK_RELEASE_MS: f32 = 15.0;
+
+/// Experiment `short_clicks`. A key or mouse click is loud for 6 to 36 ms
+/// (17 recorded keyboards and mice), a syllable for longer. Until the mic was
+/// above the threshold for this long lately, the gate opens gently and
+/// closes soon: otherwise every key press lets 200 ms of room noise through,
+/// and typing or WASD keeps the gate open nearly all the time.
+const CLICK_MS: u32 = 40;
+/// ... hold in that case,
+const CLICK_HOLD_MS: u32 = 10;
+/// ... and fade-in, as a multiple of [`ATTACK_MS`].
+const CLICK_ATTACK: f32 = 10.0;
+/// Time above the threshold counts up to this much, and is forgotten at half
+/// speed below it: a talker keeps the normal hold for 0.2 s between words.
+const VOICED_MAX_MS: u32 = 150;
 
 /// Default distance between noise floor and open threshold.
 pub const DEFAULT_MARGIN_DB: f32 = 9.0;
@@ -123,10 +138,13 @@ const RATIO_FAST_STEP_DB: f32 = 0.25;
 const RATIO_SLOW_STEP_DB: f32 = 0.1;
 /// Number of learned frames (2 s of her speech) that use the fast step.
 const RATIO_FAST_FRAMES: u32 = 400;
-/// Which quantile of the per-frame ratio is tracked. 0.5 = median: frames in
-/// which we talk too (double talk) are outliers *above* the bleed ratio, and
-/// the median ignores them as long as they are under half of her talk time.
-const RATIO_QUANTILE: f32 = 0.5;
+/// Which quantile of the per-frame ratio is tracked. Frames in which we talk
+/// too (double talk) are outliers *above* the bleed ratio. The median (0.5)
+/// ignored them only while they were under half of her talk time; in lively
+/// conversation it crept up and then the gate cut our own voice (36 % of it
+/// when both talk all the time). The 30 % quantile stays on the bleed itself
+/// and leaks less than 1 dB more of her voice; see `conversation_benchmark`.
+const RATIO_QUANTILE: f32 = 0.3;
 /// Samples this far above the estimate are almost certainly our own voice
 /// (double talk) rather than her bleed. They still pull the estimate up, but
 /// with only this weight, so a long stretch of double talk cannot drag the
@@ -216,7 +234,7 @@ pub struct GateStats {
 /// sub-window, i.e. over the last 5–5.6 s. A loud stretch therefore only
 /// raises the floor if it lasts more than 5 s *without a single quiet moment*,
 /// which speech never does.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 struct NoiseFloor {
     smoothed: f32,
     started: bool,
@@ -267,7 +285,7 @@ impl NoiseFloor {
 }
 
 /// Remote reference conditioning and bleed-ratio learning.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 struct Bleed {
     /// Remote power per frame (max of the levels set during that frame).
     ring: [f32; REF_HOLD_FRAMES],
@@ -368,6 +386,9 @@ pub struct Gate {
     /// The gate is closing because of the bleed criterion (fast release).
     ducked: bool,
     hold: u32,
+    /// Experiment `short_clicks`: time above the threshold lately, in
+    /// half samples; see [`CLICK_MS`].
+    voiced: u32,
 
     // --- thresholds (power), recomputed per frame and on parameter changes ---
     open_thr: f32,
@@ -383,6 +404,24 @@ pub struct Gate {
     /// Most recent remote level (power) and the max during the current frame.
     remote_now: f32,
     remote_frame_max: f32,
+
+    // --- round-trip measurement (spec-nightly.md D14) ---
+    /// Learning (noise floor, bleed ratio) paused.
+    frozen: bool,
+    /// Output = input (gain 1), the gate decision is ignored.
+    bypass: bool,
+
+    /// Experiment `short_clicks`, see [`Gate::set_short_clicks`].
+    short_clicks: bool,
+}
+
+/// What the gate has learned (noise floor, bleed ratio, remote reference),
+/// for [`Gate::snapshot`] / [`Gate::restore`]. Fixed size: taking and
+/// restoring one never allocates, so it is safe on the capture thread.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GateState {
+    floor: NoiseFloor,
+    bleed: Bleed,
 }
 
 impl Gate {
@@ -407,6 +446,7 @@ impl Gate {
             open: false,
             ducked: false,
             hold: 0,
+            voiced: 0,
             open_thr: f32::INFINITY,
             close_thr: f32::INFINITY,
             duck_close_thr: 0.0,
@@ -417,6 +457,9 @@ impl Gate {
             bleed: Bleed::new(),
             remote_now: 0.0,
             remote_frame_max: 0.0,
+            frozen: false,
+            bypass: false,
+            short_clicks: false,
         };
         g.update_thresholds();
         g
@@ -463,14 +506,76 @@ impl Gate {
         self.remote_now = p;
         self.remote_frame_max = self.remote_frame_max.max(p);
         // React to a rising reference at once rather than at the frame end.
-        if p > self.bleed.reference {
+        if p > self.bleed.reference && !self.frozen {
             self.bleed.reference = p;
             self.update_thresholds();
         }
     }
 
+    /// Copy of everything learned so far.
+    pub fn snapshot(&self) -> GateState {
+        GateState {
+            floor: self.floor.clone(),
+            bleed: self.bleed.clone(),
+        }
+    }
+
+    /// Puts back what was learned at [`snapshot`](Self::snapshot) time. The
+    /// per-sample state (envelope, gain) is kept, so the gain keeps ramping
+    /// smoothly from where it is.
+    pub fn restore(&mut self, state: &GateState) {
+        self.floor = state.floor.clone();
+        self.bleed = state.bleed.clone();
+        self.update_thresholds();
+    }
+
+    /// Pauses (`true`) or resumes learning the noise floor and bleed ratio.
+    /// The gate itself keeps working on what it learned before.
+    pub fn freeze(&mut self, frozen: bool) {
+        self.frozen = frozen;
+    }
+
+    pub fn is_frozen(&self) -> bool {
+        self.frozen
+    }
+
+    /// `true`: pass audio unchanged (gain 1) whatever the level, for the
+    /// round-trip measurement only. When the bypass ends the gain starts
+    /// at 1 and the normal hold/release takes over, so there is no click.
+    pub fn set_bypass(&mut self, on: bool) {
+        if self.bypass && !on {
+            self.gain = 1.0;
+        }
+        self.bypass = on;
+    }
+
+    pub fn is_bypassed(&self) -> bool {
+        self.bypass
+    }
+
     /// Gates `samples` in place.
+    /// Experiment `short_clicks`: keys and mouse clicks open the gate only
+    /// briefly, see [`CLICK_MS`].
+    pub fn set_short_clicks(&mut self, on: bool) {
+        self.short_clicks = on;
+    }
+
+    /// For measurements: decides on `mic`, applies that to `part` (only the
+    /// voice or only the noise of the same recording).
+    pub fn process_part(&mut self, mic: &[i16], part: &mut [i16]) {
+        for (m, p) in mic.iter().zip(part) {
+            *p = (*p as f32 * self.step(*m as f32 / 32768.0)).round() as i16;
+        }
+    }
+
     pub fn process(&mut self, samples: &mut [i16]) {
+        if self.bypass {
+            // Keep the envelope and level meter running; output untouched.
+            for s in samples.iter() {
+                self.step(*s as f32 / 32768.0);
+            }
+            return;
+        }
         for s in samples.iter_mut() {
             let g = self.step(*s as f32 / 32768.0);
             // |g| <= 1, so this cannot overflow.
@@ -498,6 +603,16 @@ impl Gate {
         pow_to_db(self.level)
     }
 
+    /// Current open threshold (noise floor or bleed criterion, whichever is
+    /// higher), dBFS; -100 before the first frame.
+    pub fn threshold_db(&self) -> f32 {
+        if self.open_thr.is_finite() {
+            pow_to_db(self.open_thr)
+        } else {
+            -100.0
+        }
+    }
+
     /// Learned ratio between the partner's voice in our mic and the level
     /// played to us, dB.
     pub fn bleed_ratio_db(&self) -> f32 {
@@ -520,9 +635,21 @@ impl Gate {
     /// apply. Kept separate from [`process`](Self::process) so tests can
     /// observe the gain sample by sample.
     #[inline]
+    fn half_samples(&self, ms: u32) -> u32 {
+        self.sample_rate / 1000 * ms * 2
+    }
+
+    /// Not above the threshold long enough to be sure it is a voice.
+    fn maybe_click(&self) -> bool {
+        self.short_clicks && self.voiced < self.half_samples(CLICK_MS)
+    }
+
     fn step(&mut self, x: f32) -> f32 {
         let p = x * x;
         self.env += self.env_coef * (p - self.env);
+        if self.env <= self.close_thr {
+            self.voiced = self.voiced.saturating_sub(1);
+        }
 
         if self.env > self.open_thr {
             self.open = true;
@@ -543,11 +670,23 @@ impl Gate {
                 self.hold = self.hold.min(self.duck_hold_samples);
                 self.ducked = true;
             }
+            if self.env > self.close_thr {
+                self.voiced = (self.voiced + 2).min(self.half_samples(VOICED_MAX_MS));
+            }
+            if self.maybe_click() {
+                self.hold = self.hold.min(self.half_samples(CLICK_HOLD_MS) / 2);
+                self.ducked = true;
+            }
         }
 
         let target = if self.open { 1.0 } else { CLOSED_GAIN };
         if self.gain < target {
-            self.gain = (self.gain + self.attack_step).min(target);
+            let step = if self.maybe_click() {
+                self.attack_step / CLICK_ATTACK
+            } else {
+                self.attack_step
+            };
+            self.gain = (self.gain + step).min(target);
         } else if self.gain > target {
             let step = if self.ducked {
                 self.duck_release_step
@@ -571,8 +710,10 @@ impl Gate {
         self.frame_acc = 0.0;
         self.frame_n = 0;
         self.level = power;
-        self.floor.update(power);
-        self.bleed.update(power, self.remote_frame_max);
+        if !self.frozen {
+            self.floor.update(power);
+            self.bleed.update(power, self.remote_frame_max);
+        }
         self.remote_frame_max = self.remote_now;
         self.update_thresholds();
     }
@@ -1108,5 +1249,212 @@ mod tests {
         assert_eq!(g.sensitivity(), 0.5);
         assert_eq!(g.floor_db(), 0.0);
         assert!(!g.is_open());
+    }
+
+    /// Round-trip measurement (spec-nightly.md D14): with learning frozen and
+    /// the bypass on, a loud signal that is also played to us (the chirp in
+    /// the ear cup) passes untouched and teaches the gate nothing; afterwards
+    /// the learned state is exactly what it was.
+    #[test]
+    fn measurement_bypass_freezes_learning_and_restores() {
+        let (mut g, _, _) = duck_scenario(10.0);
+        let before = g.snapshot();
+        let (floor, ratio) = (g.floor_db(), g.bleed_ratio_db());
+        assert!(ratio > -25.0 && ratio < -5.0, "learned ratio {ratio}");
+
+        let saved = g.snapshot();
+        g.freeze(true);
+        g.set_bypass(true);
+        assert!(g.is_frozen() && g.is_bypassed());
+        // 6 s of a loud tone in the mic while the same tone is "played"
+        // at a similar level: exactly the pattern bleed learning feeds on.
+        let tone: Vec<f32> = (0..6 * SR).map(|i| 0.3 * (i as f32 * 0.07).sin()).collect();
+        let mut pcm: Vec<i16> = tone.iter().map(|x| (x * 32767.0) as i16).collect();
+        let orig = pcm.clone();
+        for chunk in pcm.chunks_mut(480) {
+            g.set_remote_level(0.25);
+            g.process(chunk);
+        }
+        assert_eq!(pcm, orig, "bypass must not touch the audio");
+        assert_eq!(g.snapshot(), before, "nothing learned while frozen");
+        assert_eq!((g.floor_db(), g.bleed_ratio_db()), (floor, ratio));
+        assert!(g.level_db() > -20.0, "level meter keeps running");
+
+        g.restore(&saved);
+        g.set_bypass(false);
+        g.freeze(false);
+        assert_eq!(g.snapshot(), saved);
+        // Closing after the bypass is a ramp, not a click.
+        let mut silence = vec![0i16; ms(300.0)];
+        let mut last = g.gain();
+        assert_eq!(last, 1.0);
+        for i in 0..silence.len() {
+            g.process(&mut silence[i..i + 1]);
+            assert!(last - g.gain() < 0.01, "gain step at {i}");
+            last = g.gain();
+        }
+        assert!(g.gain() <= CLOSED_GAIN + 1e-6, "closed again: {}", g.gain());
+        // Learning works again.
+        run(&mut g, &noise(80, 6 * SR, -45.0), None);
+        assert!(g.floor_db() > floor + 10.0);
+    }
+
+    #[test]
+    fn restore_undoes_learning_that_happened_anyway() {
+        let mut g = settled_gate();
+        let saved = g.snapshot();
+        run(&mut g, &noise(81, 7 * SR, -40.0), None);
+        assert_ne!(g.snapshot(), saved);
+        g.restore(&saved);
+        assert_eq!(g.snapshot(), saved);
+        assert!((g.floor_db() + 60.0).abs() < 3.0, "{}", g.floor_db());
+    }
+
+    /// Key presses: 15 ms of noise dying away, every 0.12 to 0.45 s.
+    fn typing(seed: u64, n: usize, db: f32) -> Vec<f32> {
+        let mut r = Lcg(seed);
+        let mut out = vec![0.0f32; n];
+        let mut t = SR;
+        while t < n {
+            for i in 0..ms(60.0).min(n - t) {
+                let fade = (-(i as f32) / ms(7.0) as f32).exp();
+                out[t + i] = db_to_amp(db) * 1.7 * fade * r.range(-1.0, 1.0);
+            }
+            t += ms(r.range(120.0, 450.0));
+        }
+        out
+    }
+
+    /// Typing kept the gate open nearly all the time. With `short_clicks`
+    /// only for the clicks themselves, while a voice loses nothing.
+    #[test]
+    fn short_clicks_keep_the_gate_closed_while_typing() {
+        let n = 20 * SR;
+        let room = noise(1, n, -58.0);
+        let open = |on: bool, db: f32| {
+            let keys = typing(2, n, db);
+            let mut g = Gate::new(SR as u32);
+            g.set_short_clicks(on);
+            let gains = run(&mut g, &add(&room, &keys), None);
+            let part = &gains[2 * SR..];
+            (
+                part.iter().filter(|g| **g > 0.3).count() as f32 / part.len() as f32,
+                passed(&keys, &gains, 2 * SR..n),
+            )
+        };
+        for db in [-40.0, -30.0] {
+            let ((was, keys_was), (now, keys_now)) = (open(false, db), open(true, db));
+            println!(
+                "typing at {db} dB: open {:.0} -> {:.0} %, clicks passed {:.0} -> {:.0} %",
+                was * 100.0,
+                now * 100.0,
+                keys_was * 100.0,
+                keys_now * 100.0
+            );
+            assert!(was > 0.6 && now < 0.2);
+            assert!(keys_now < keys_was / 2.0);
+        }
+        // Normal and very soft speech.
+        for db in [-22.0, -38.0] {
+            let (voice, _) = speech(3, n, db, Some((0.2, 0.8)));
+            let mut g = Gate::new(SR as u32);
+            g.set_short_clicks(true);
+            let gains = run(&mut g, &add(&room, &voice), None);
+            let through = passed(&voice, &gains, 2 * SR..n);
+            println!("voice at {db} dB: {:.2} % passed", through * 100.0);
+            assert!(through > 0.98);
+        }
+    }
+
+    /// Result of one simulated conversation (last 40 of 60 s).
+    #[derive(Debug, Clone, Copy)]
+    struct Talk {
+        /// Energy of our own voice that got through, 0..1.
+        own: f32,
+        /// Part of our voiced time that was cut (gain < 0.5), 0..1.
+        cut: f32,
+        /// Her voice leaking back, dB relative to what we hear of her.
+        leak_db: f32,
+        ratio_db: f32,
+    }
+
+    /// 60 s of conversation in one room. `overlap`: part of the sentences in
+    /// which both talk at once (the rest alternates). Levels in dBFS while
+    /// voiced; the reference lags the bleed by 20 ms, as in reality.
+    fn conversation(seed: u64, overlap: f32, bleed_db: f32, own_db: f32, her_db: f32) -> Talk {
+        let n = 60 * SR;
+        let (mut hers, _) = speech(seed, n, her_db, Some((0.2, 0.6)));
+        let (mut own, mut voiced) = speech(seed + 1, n, own_db, Some((0.2, 0.6)));
+        // Turns of 2.5 s: both, or one of the two.
+        let mut r = Lcg(seed + 2);
+        let turn = SR * 5 / 2;
+        let mut mine = false;
+        for t in 0..n / turn {
+            let span = t * turn..(t + 1) * turn;
+            if r.unit() < overlap {
+                continue;
+            }
+            mine = !mine;
+            if mine {
+                hers[span].fill(0.0);
+            } else {
+                own[span.clone()].fill(0.0);
+                voiced[span].fill(false);
+            }
+        }
+        let bleed: Vec<f32> = hers.iter().map(|x| x * db_to_amp(bleed_db)).collect();
+        let mic = add(&add(&bleed, &own), &noise(seed + 3, n, -62.0));
+        let mut g = Gate::new(SR as u32);
+        let gains = run(&mut g, &mic, Some((&hers, ms(20.0) as isize)));
+        let range = 20 * SR..n;
+        // Loud part of the syllables only: their soft edges are inaudible.
+        let loud = db_to_amp(own_db - 6.0);
+        let (mut cut, mut total) = (0usize, 0usize);
+        for i in range.clone() {
+            if voiced[i] && own[i].abs() > loud {
+                total += 1;
+                cut += (gains[i] < 0.5) as usize;
+            }
+        }
+        let leak: f32 = range
+            .clone()
+            .map(|i| (bleed[i] * gains[i]).powi(2))
+            .sum::<f32>();
+        let heard: f32 = range.clone().map(|i| hers[i] * hers[i]).sum::<f32>();
+        Talk {
+            own: passed(&own, &gains, range),
+            cut: cut as f32 / total.max(1) as f32,
+            leak_db: pow_to_db(leak / heard.max(1e-12)),
+            ratio_db: g.bleed_ratio_db(),
+        }
+    }
+
+    /// Lively conversation must not make the gate cut our own voice, and her
+    /// voice must stay out of our mic just as well as before. With the median
+    /// as learning target the first two "both talk" cases were cut 36 %.
+    #[test]
+    fn conversation_benchmark() {
+        // (own dBFS, her dBFS, bleed dB, overlap) -> max cut, max leak dB.
+        for (own_db, her_db, bleed_db, overlap, max_cut, max_leak) in [
+            (-20.0, -20.0, -15.0, 1.0, 0.12, -18.0),
+            (-30.0, -20.0, -25.0, 1.0, 0.12, -28.0),
+            (-20.0, -20.0, -15.0, 0.3, 0.06, -21.0),
+            (-20.0, -20.0, -15.0, 0.0, 0.03, -25.0),
+            (-30.0, -20.0, -25.0, 0.0, 0.03, -35.0),
+            (-20.0, -20.0, -35.0, 0.6, 0.01, -37.0),
+        ] {
+            let t = conversation(500, overlap, bleed_db, own_db, her_db);
+            println!(
+                "own {own_db} her {her_db} bleed {bleed_db} overlap {:.0} %: own voice \
+                 passed {:.1} %, cut {:.1} %, leak {:.1} dB, ratio {:.1} dB",
+                overlap * 100.0,
+                t.own * 100.0,
+                t.cut * 100.0,
+                t.leak_db,
+                t.ratio_db
+            );
+            assert!(t.cut < max_cut, "cut {}", t.cut);
+            assert!(t.leak_db < max_leak, "leak {}", t.leak_db);
+        }
     }
 }

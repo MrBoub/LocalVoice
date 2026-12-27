@@ -184,11 +184,6 @@ impl DeviceWatcher {
     pub fn generation(&self) -> u32 {
         self.generation.load(Ordering::Acquire)
     }
-
-    /// Shared handle to the counter, for threads that do not own the watcher.
-    pub fn generation_handle(&self) -> Arc<AtomicU32> {
-        self.generation.clone()
-    }
 }
 
 impl Drop for DeviceWatcher {

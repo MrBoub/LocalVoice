@@ -135,8 +135,8 @@ pub enum LostReason {
 /// they should be carried out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
-    /// Broadcast this beacon now (to 255.255.255.255 and the subnet
-    /// broadcast address, on [`PORT`]).
+    /// Broadcast this beacon now (to 255.255.255.255 and the broadcast
+    /// address of every network of this PC, on [`PORT`]).
     SendBeacon(Beacon),
     /// Send an (encrypted) keepalive to the connected peer.
     SendKeepalive { to: SocketAddr },
@@ -241,6 +241,8 @@ enum Conn {
         last_rx: Time,
         /// Earliest time a new probe handshake may be started.
         next_probe: Time,
+        /// Last beacon of the peer from `addr` itself.
+        beacon_here: Time,
     },
 }
 
@@ -534,6 +536,7 @@ impl Link {
             addr,
             last_rx: now,
             next_probe: now + self.cfg.probe_interval,
+            beacon_here: now,
         });
     }
 
@@ -688,7 +691,15 @@ impl Link {
     /// A beacon of a paired peer arrived at `addr`.
     fn paired_beacon(&mut self, now: Time, fp: Fingerprint, addr: SocketAddr) {
         let initiator = initiates_handshake(self.me, fp);
+        // One lost beacon does not count as "gone from there".
+        let gone_after = self.cfg.beacon_interval * 3 / 2;
         match self.conn {
+            Conn::Connected {
+                peer,
+                addr: here,
+                ref mut beacon_here,
+                ..
+            } if peer == fp && here == addr => *beacon_here = now,
             // The peer moved while we were setting up: retry at the new
             // address right away (no session yet, so nothing to redirect).
             Conn::Initiating {
@@ -702,13 +713,22 @@ impl Link {
             // Connected, but the peer beacons from elsewhere. Probably its
             // IP changed and our session is stale. Beacons are forgeable, so
             // keep the session and only *try* a handshake there (rate
-            // limited); it takes over only once it succeeds.
+            // limited); it takes over only once it succeeds. A peer that also
+            // still beacons from the session's address is reachable over two
+            // networks (a cable between the PCs plus the normal LAN, a VPN):
+            // leave a working session alone.
             Conn::Connected {
                 peer,
                 addr: old,
                 ref mut next_probe,
+                beacon_here,
                 ..
-            } if peer == fp && old != addr && initiator && now >= *next_probe => {
+            } if peer == fp
+                && old != addr
+                && initiator
+                && now >= *next_probe
+                && now.saturating_sub(beacon_here) >= gone_after =>
+            {
                 *next_probe = now + self.cfg.probe_interval;
                 self.queue.push(Action::StartHandshake {
                     peer,

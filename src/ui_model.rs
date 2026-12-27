@@ -67,7 +67,10 @@ impl EngineStatus {
 /// Numbers for the "Statistieken" panel. Plain values; 0 = unknown/none.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct EngineStats {
-    /// Estimated mouth-to-ear latency (one direction).
+    /// LocalVoice's own share of the delay, one direction: the other PC's
+    /// capture period + jitter buffer + render queue. Excludes both
+    /// headsets, wireless links and the Windows audio engine; the real
+    /// figure comes from "Rondetijd meten".
     pub latency_ms: f32,
     /// Average jitter-buffer fill.
     pub buffer_ms: f32,
@@ -98,8 +101,10 @@ pub struct EngineStats {
     pub gate_open: bool,
     /// Tracked noise floor of the mic, dBFS.
     pub noise_floor_db: f32,
-    /// Current mic level, dBFS.
+    /// Current mic level, dBFS (peak since the previous update).
     pub mic_level_db: f32,
+    /// Gate open threshold, dBFS (level meter marker).
+    pub gate_threshold_db: f32,
     /// Exclusive mode actually active (may differ from the setting after a
     /// fallback to shared mode).
     pub exclusive_mode: bool,
@@ -120,10 +125,7 @@ impl EngineStats {
     pub fn rows(&self) -> Vec<(&'static str, String)> {
         let yn = |b: bool| if b { "ja" } else { "nee" }.to_string();
         vec![
-            (
-                "Latency (mond tot oor)",
-                format!("{:.1} ms", self.latency_ms),
-            ),
+            (LATENCY_LABEL, format!("{:.1} ms", self.latency_ms)),
             ("Buffervulling", format!("{:.1} ms", self.buffer_ms)),
             (
                 "Dal / doel",
@@ -226,18 +228,130 @@ pub struct UiSnapshot {
     pub stats: EngineStats,
     pub capture_devices: Vec<AudioDevice>,
     pub render_devices: Vec<AudioDevice>,
+    /// Names of the devices in use now (empty: none).
+    pub mic_name: String,
+    pub out_name: String,
     pub pairing: PairingState,
     /// No discovery packets for 10 s: offer "Firewall-regel toevoegen".
     pub firewall_suspected: bool,
+    /// Windows' privacy settings keep the microphone closed.
+    pub mic_blocked: bool,
     /// Settings, devices and live numbers of the other PC (while connected).
     pub remote: Option<RemoteView>,
+    /// "Rondetijd meten" started on this PC.
+    pub round_trip: RoundTripView,
+    /// The other PC is measuring and our mic is ungated: "Meting bezig".
+    pub measuring_here: bool,
+    /// Summary of this conversation ([`crate::tally`]), after half a minute.
+    pub conversation: Option<String>,
+    /// Experiment that would make this conversation faster (key, ms); see
+    /// [`crate::tally::Tally::advice`].
+    pub advice: Option<(&'static str, f64)>,
+    /// "Hoor jezelf" is on.
+    pub hearing_self: bool,
+    /// Measuring for the other PC's comparison: chirps instead of our voice.
+    pub helping: bool,
+    /// "Automatisch vergelijken" on this PC.
+    pub compare: CompareView,
 }
+
+/// State of "Automatisch vergelijken" ([`crate::compare`]).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub enum CompareView {
+    #[default]
+    Idle,
+    Running(crate::compare::Status),
+    Done(crate::compare::Outcome),
+    /// Dutch reason.
+    Failed(String),
+}
+
+/// Dutch text shown on the measured PC while its gate is open.
+pub const MEASURING_HERE: &str =
+    "Meting bezig: de andere pc meet de rondetijd (microfoon max. 10 s open)";
+
+/// How long "Hoor jezelf" lasts, seconds.
+pub const HEAR_SELF_S: u64 = 20;
+
+/// Dutch text on the PC that sends the chirps for the other's comparison.
+pub const HELPING: &str =
+    "De andere pc vergelijkt instellingen: in plaats van jouw stem hoort de ander even piepjes.";
+
+/// State of a round-trip measurement started on this PC.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub enum RoundTripView {
+    #[default]
+    Idle,
+    /// Waiting for the other PC to agree.
+    Waiting,
+    /// Chirps playing, 0..1 done.
+    Running(f32),
+    Done {
+        /// "Rondetijd 87.3 ms (spreiding 0.4 ms, 5/5 chirps, ...)"
+        line: String,
+        /// Advice when unreliable.
+        tip: Option<String>,
+        /// Full text for "Statistieken kopiëren" (result, per chirp,
+        /// experiments of both PCs).
+        report: String,
+    },
+    /// Dutch reason, e.g. "Andere pc staat dit niet toe".
+    Failed(String),
+}
+
+impl RoundTripView {
+    pub fn busy(&self) -> bool {
+        matches!(self, RoundTripView::Waiting | RoundTripView::Running(_))
+    }
+
+    /// One line for the window.
+    pub fn status_text(&self) -> Option<String> {
+        match self {
+            RoundTripView::Idle => None,
+            RoundTripView::Waiting => Some("Wachten op de andere pc...".into()),
+            RoundTripView::Running(f) => Some(format!(
+                "Meten... {:.0} % (5 piepjes in de headset van de ander)",
+                f * 100.0
+            )),
+            RoundTripView::Done { line, .. } => Some(line.clone()),
+            RoundTripView::Failed(why) => Some(format!("Meting mislukt: {why}")),
+        }
+    }
+}
+
+/// Label of [`EngineStats::latency_ms`] (also used for the other PC).
+pub const LATENCY_LABEL: &str = "Vertraging netwerk + buffer";
+/// What that number leaves out (hover text / note under the statistics).
+pub const LATENCY_NOTE: &str = "Alleen het deel van LocalVoice zelf: netwerk en buffer. \
+     Headsets, draadloze verbinding en de Windows-geluidsengine komen er nog bij. \
+     De echte vertraging meet je met Rondetijd meten (bij Andere pc).";
 
 /// What we know about the other PC (M9).
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct RemoteView {
     pub state: crate::remote::RemoteState,
     pub devices: crate::remote::RemoteDevices,
+    /// Fast level meter of that PC (less than a second old), while this PC
+    /// asks for it (`UiCommand::WatchRemoteLevels`).
+    pub levels: Option<crate::remote::RemoteLevels>,
+}
+
+impl RemoteView {
+    /// That PC runs another LocalVoice build ("" = too old to say).
+    pub fn version_differs(&self) -> bool {
+        self.state.version != crate::VERSION
+    }
+
+    /// Why you do not hear the other person, if that is on their side.
+    pub fn silence_reason(&self) -> Option<&'static str> {
+        if self.state.no_sound {
+            Some("De andere pc heeft geen geluid: microfoon of koptelefoon werkt daar niet.")
+        } else if self.state.muted {
+            Some("De ander heeft de microfoon gedempt.")
+        } else {
+            None
+        }
+    }
 }
 
 impl Default for UiSnapshot {
@@ -248,9 +362,19 @@ impl Default for UiSnapshot {
             stats: EngineStats::default(),
             capture_devices: Vec::new(),
             render_devices: Vec::new(),
+            mic_name: String::new(),
+            out_name: String::new(),
             pairing: PairingState::Idle,
             firewall_suspected: false,
+            mic_blocked: false,
             remote: None,
+            round_trip: RoundTripView::Idle,
+            measuring_here: false,
+            conversation: None,
+            advice: None,
+            hearing_self: false,
+            helping: false,
+            compare: CompareView::Idle,
         }
     }
 }
@@ -271,8 +395,13 @@ pub enum EngineEvent {
     /// The other PC changed one of our settings (allowed by the user): the UI
     /// applies it exactly like a local change, so it is saved and shown.
     RemoteSet(crate::remote::RemoteSet),
+    /// The Windows name of the paired PC became known or changed: replaces
+    /// the placeholder name in `config.toml`.
+    PeerName(String),
     /// Pairing confirmed on both sides: the UI stores this in `config.toml`.
     Paired(PairedPeer),
+    /// LocalVoice was started a second time: show the settings window.
+    ShowWindow,
     /// Something the user should know once (e.g. "Microfoon bezet:
     /// terugval naar gedeelde modus"). Dutch.
     Notice(String),
@@ -315,6 +444,20 @@ pub enum UiCommand {
     SetAllowRemote(bool),
     /// Change a setting on the other PC.
     Remote(crate::remote::RemoteSet),
+    /// Experiment toggles changed (local only; reopens audio).
+    SetExperiments(crate::experiments::Experiments),
+    /// "Rondetijd meten": measure the round trip via the other PC.
+    MeasureRoundTrip,
+    /// Start / stop "Automatisch vergelijken".
+    StartCompare,
+    StopCompare,
+    /// "Bromfilter" (mic high-pass) on/off.
+    SetHighPass(bool),
+    /// "Hoor jezelf" on or off (switches itself off after [`HEAR_SELF_S`]).
+    HearSelf(bool),
+    /// The "Andere pc" section is visible: keep its level meter coming.
+    /// Sent about once a second while shown.
+    WatchRemoteLevels,
 }
 
 /// What the UI needs from the engine. Implemented by [`EngineLink`] (the
@@ -415,6 +558,79 @@ impl EngineSide {
 // Presentation helpers (pure, tested)
 // ---------------------------------------------------------------------------
 
+/// What the user should see for the engine's state, most urgent first: no
+/// sound at all, then a live connection, then why it cannot connect.
+pub fn engine_status(
+    link: crate::link::LinkStatus,
+    peer_name: &str,
+    latency_ms: f32,
+    muted: bool,
+    audio_error: Option<&str>,
+    version_mismatch: Option<String>,
+    notice: Option<&str>,
+) -> EngineStatus {
+    if let Some(e) = audio_error {
+        // Also while connected: a green icon without sound would be a lie.
+        return EngineStatus::Problem(audio_error_text(e));
+    }
+    if link == crate::link::LinkStatus::Connected {
+        return EngineStatus::connected(peer_name, latency_ms, muted);
+    }
+    match (version_mismatch, notice) {
+        // Can never connect: say so instead of "searching" forever.
+        (Some(v), _) => EngineStatus::Problem(v),
+        (None, Some(n)) => EngineStatus::Problem(n.into()),
+        (None, None) => EngineStatus::Searching,
+    }
+}
+
+/// Text of a device drop-down. `open` = name of the device in use, shown
+/// behind "Windows-standaard" so you can see what that is.
+pub fn device_text(chosen: &Option<String>, devices: &[AudioDevice], open: &str) -> String {
+    match chosen {
+        None if open.is_empty() => DEFAULT_DEVICE.into(),
+        None => format!("{DEFAULT_DEVICE} ({open})"),
+        Some(id) => devices
+            .iter()
+            .find(|d| &d.id == id)
+            .map_or_else(|| "Niet aangesloten apparaat".into(), |d| d.name.clone()),
+    }
+}
+
+/// The "follow Windows" choice in the device drop-downs.
+pub const DEFAULT_DEVICE: &str = "Windows-standaard";
+
+/// Seconds left in the 60 s pairing window (at least 1 while it is open).
+pub fn pairing_seconds_left(elapsed: std::time::Duration) -> u32 {
+    let window = crate::link::LinkConfig::default().pairing_window;
+    (window.saturating_sub(elapsed).as_secs_f32().ceil() as u32).max(1)
+}
+
+/// The error of a microphone that Windows' privacy settings keep closed
+/// (E_ACCESSDENIED): plugging in the headset again does not help then.
+pub fn mic_blocked(e: &str) -> bool {
+    e.starts_with("Capture") && e.to_ascii_lowercase().contains("0x80070005")
+}
+
+/// Dutch text for a sound device that does not open ("Capture: ..." /
+/// "Render: ..." from the audio backend).
+pub fn audio_error_text(e: &str) -> String {
+    if mic_blocked(e) {
+        return "Geen geluid: Windows geeft apps geen toegang tot de microfoon. Zet in de \
+                privacy-instellingen van Windows \"Bureaublad-apps toegang geven tot je \
+                microfoon\" aan."
+            .into();
+    }
+    let what = if e.starts_with("Capture") {
+        "de microfoon kan niet worden geopend"
+    } else if e.starts_with("Render") {
+        "de koptelefoon kan niet worden geopend"
+    } else {
+        "een geluidsapparaat kan niet worden geopend"
+    };
+    format!("Geen geluid: {what}. Is de headset aangesloten? LocalVoice blijft het proberen. ({e})")
+}
+
 /// Tray icon colour (spec "Tray-icoon").
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TrayColour {
@@ -453,7 +669,9 @@ pub fn tray_colour(status: &EngineStatus) -> TrayColour {
     }
 }
 
-/// First line of the tray menu, e.g. "● Verbonden met PC-NAAM (24 ms)".
+/// First line of the tray menu, e.g. "● Verbonden met PC-NAAM (24 ms +
+/// headsets)": the number is only LocalVoice's own share (see
+/// [`LATENCY_NOTE`]).
 pub fn status_line(status: &EngineStatus, paired: bool) -> String {
     match status {
         EngineStatus::Searching if paired => "○ Zoekt naar de andere pc…".into(),
@@ -461,11 +679,11 @@ pub fn status_line(status: &EngineStatus, paired: bool) -> String {
         EngineStatus::Connected {
             peer_name,
             latency_ms,
-        } => format!("● Verbonden met {peer_name} ({latency_ms:.0} ms)"),
+        } => format!("● Verbonden met {peer_name} ({latency_ms:.0} ms + headsets)"),
         EngineStatus::Muted {
             peer_name,
             latency_ms,
-        } => format!("● Gedempt — verbonden met {peer_name} ({latency_ms:.0} ms)"),
+        } => format!("● Gedempt — verbonden met {peer_name} ({latency_ms:.0} ms + headsets)"),
         EngineStatus::Problem(msg) => format!("⚠ {msg}"),
     }
 }
@@ -586,6 +804,8 @@ impl MockSim {
                 AudioDevice::new("{mock-out-1}", "Hoofdtelefoon (USB-headset)"),
                 AudioDevice::new("{mock-out-2}", "Luidsprekers (Realtek Audio)"),
             ],
+            conversation: Some("1 u 12 min, vertraging gem. 21 ms (19-34), geen haperingen".into()),
+            compare: CompareView::Done(crate::compare::Outcome::demo()),
             ..UiSnapshot::default()
         };
         MockSim {
@@ -673,7 +893,15 @@ impl MockSim {
                 self.total_t = 0.0;
             }
             UiCommand::Quit => self.quit = true,
-            UiCommand::SetAllowRemote(_) | UiCommand::Remote(_) => {}
+            UiCommand::SetAllowRemote(_)
+            | UiCommand::Remote(_)
+            | UiCommand::SetExperiments(_)
+            | UiCommand::MeasureRoundTrip
+            | UiCommand::StartCompare
+            | UiCommand::StopCompare
+            | UiCommand::SetHighPass(_)
+            | UiCommand::HearSelf(_)
+            | UiCommand::WatchRemoteLevels => {}
         }
     }
 
@@ -863,11 +1091,11 @@ mod tests {
     fn status_lines() {
         assert_eq!(
             status_line(&EngineStatus::connected("PC-NAAM", 24.4, false), true),
-            "● Verbonden met PC-NAAM (24 ms)"
+            "● Verbonden met PC-NAAM (24 ms + headsets)"
         );
         assert_eq!(
             status_line(&EngineStatus::connected("PC-NAAM", 24.6, true), true),
-            "● Gedempt — verbonden met PC-NAAM (25 ms)"
+            "● Gedempt — verbonden met PC-NAAM (25 ms + headsets)"
         );
         assert!(status_line(&EngineStatus::Searching, true).contains("Zoekt"));
         assert!(status_line(&EngineStatus::Searching, false).contains("Niet gekoppeld"));
@@ -881,7 +1109,7 @@ mod tests {
     #[test]
     fn tooltip_fits_windows_limit() {
         let t = tooltip(&EngineStatus::connected("PC", 3.0, false), true);
-        assert_eq!(t, "LocalVoice — Verbonden met PC (3 ms)");
+        assert_eq!(t, "LocalVoice — Verbonden met PC (3 ms + headsets)");
         let long = EngineStatus::Problem("é😀".repeat(100));
         let t = tooltip(&long, true);
         assert!(t.encode_utf16().count() <= TOOLTIP_MAX);
@@ -1075,5 +1303,107 @@ mod tests {
                 UiCommand::Quit
             ]
         );
+    }
+
+    #[test]
+    fn round_trip_view_texts() {
+        assert!(RoundTripView::Idle.status_text().is_none());
+        assert!(RoundTripView::Waiting.busy());
+        assert!(RoundTripView::Running(0.5).busy());
+        assert!(RoundTripView::Running(0.5)
+            .status_text()
+            .unwrap()
+            .contains("50 %"));
+        let f = RoundTripView::Failed("Andere pc staat dit niet toe".into());
+        assert!(!f.busy());
+        assert_eq!(
+            f.status_text().unwrap(),
+            "Meting mislukt: Andere pc staat dit niet toe"
+        );
+        assert_eq!(UiSnapshot::default().round_trip, RoundTripView::Idle);
+    }
+
+    #[test]
+    fn no_sound_is_a_problem_even_while_connected() {
+        use crate::link::LinkStatus::*;
+        let st = |link, audio, mismatch: Option<&str>, notice| {
+            engine_status(
+                link,
+                "PC",
+                20.0,
+                false,
+                audio,
+                mismatch.map(Into::into),
+                notice,
+            )
+        };
+        let EngineStatus::Problem(text) = st(Connected, Some("Capture: weg"), None, None) else {
+            panic!("connected without sound must not look fine");
+        };
+        assert!(text.contains("microfoon") && text.contains("weg"), "{text}");
+        assert!(audio_error_text("Render: x").contains("koptelefoon"));
+        let blocked = "Capture: Access is denied. (0x80070005)";
+        assert!(mic_blocked(blocked) && audio_error_text(blocked).contains("privacy"));
+        assert!(!mic_blocked("Render: Access is denied. (0x80070005)"));
+        assert!(!mic_blocked("Capture: (0x88890004)"));
+        // Without an audio problem: as before.
+        assert!(matches!(
+            st(Connected, None, Some("versie"), Some("melding")),
+            EngineStatus::Connected { .. }
+        ));
+        assert_eq!(
+            st(Searching, None, Some("versie"), Some("melding")),
+            EngineStatus::Problem("versie".into())
+        );
+        assert_eq!(
+            st(Searching, None, None, Some("melding")),
+            EngineStatus::Problem("melding".into())
+        );
+        assert_eq!(st(Searching, None, None, None), EngineStatus::Searching);
+    }
+
+    #[test]
+    fn pairing_counts_down() {
+        use std::time::Duration;
+        let left = |ms| pairing_seconds_left(Duration::from_millis(ms));
+        assert_eq!(
+            (left(0), left(1), left(1_000), left(30_500)),
+            (60, 60, 59, 30)
+        );
+        assert_eq!((left(59_900), left(60_000), left(99_000)), (1, 1, 1));
+    }
+
+    #[test]
+    fn says_why_the_other_person_is_silent() {
+        let view = |muted, no_sound| RemoteView {
+            state: crate::remote::RemoteState {
+                muted,
+                no_sound,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert_eq!(view(false, false).silence_reason(), None);
+        assert!(view(true, false)
+            .silence_reason()
+            .unwrap()
+            .contains("gedempt"));
+        // Broken sound explains more than the mute switch.
+        assert!(view(true, true)
+            .silence_reason()
+            .unwrap()
+            .contains("geen geluid"));
+    }
+
+    #[test]
+    fn device_drop_down_text() {
+        let list = [AudioDevice::new("a", "Arctis Nova 5")];
+        assert_eq!(device_text(&None, &list, ""), "Windows-standaard");
+        assert_eq!(
+            device_text(&None, &list, "Arctis Nova 5"),
+            "Windows-standaard (Arctis Nova 5)"
+        );
+        assert_eq!(device_text(&Some("a".into()), &list, "x"), "Arctis Nova 5");
+        assert!(device_text(&Some("b".into()), &list, "x").starts_with("Niet aangesloten"));
     }
 }

@@ -11,6 +11,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+#[cfg(not(windows))]
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_BYTES: u64 = 1024 * 1024;
@@ -46,7 +47,19 @@ pub fn path() -> Option<PathBuf> {
         .map(|s| s.path.clone())
 }
 
+/// "2026-11-17 19:04:05", the clock on the wall.
+#[cfg(windows)]
+fn timestamp() -> String {
+    // SAFETY: plain call without arguments.
+    let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+        t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond
+    )
+}
+
 /// "2026-11-17 18:04:05 UTC" without pulling in a date crate.
+#[cfg(not(windows))]
 fn timestamp() -> String {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -73,9 +86,29 @@ fn timestamp() -> String {
 
 /// Writes one line. Never panics; on errors the line is dropped.
 pub fn line(msg: impl AsRef<str>) {
-    let text = format!("{} {}\n", timestamp(), msg.as_ref());
-    let mut guard = SINK.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(sink) = guard.as_mut() else {
+    write(
+        &mut SINK.lock().unwrap_or_else(|e| e.into_inner()),
+        msg.as_ref(),
+    );
+}
+
+/// [`line`] for a crashing thread, which may itself hold the lock: gives up
+/// after a moment instead of waiting for ever.
+pub fn try_line(msg: &str) {
+    for _ in 0..10 {
+        match SINK.try_lock() {
+            Ok(mut g) => return write(&mut g, msg),
+            Err(std::sync::TryLockError::Poisoned(e)) => return write(&mut e.into_inner(), msg),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+    }
+}
+
+fn write(sink: &mut Option<Sink>, msg: &str) {
+    let text = format!("{} {msg}\n", timestamp());
+    let Some(sink) = sink.as_mut() else {
         if std::env::var_os("LOCALVOICE_DEBUG").is_some() {
             eprint!("{text}");
         }
@@ -106,7 +139,12 @@ mod tests {
     #[test]
     fn timestamp_format() {
         let t = timestamp();
-        assert_eq!(t.len(), "2026-11-17 18:04:05 UTC".len(), "{t}");
+        let example = if cfg!(windows) {
+            "2026-11-17 19:04:05"
+        } else {
+            "2026-11-17 18:04:05 UTC"
+        };
+        assert_eq!(t.len(), example.len(), "{t}");
         assert!(t.starts_with("20"), "{t}");
     }
 
@@ -116,6 +154,13 @@ mod tests {
         let path = dir.join("localvoice.log");
         init(&path).unwrap();
         line("hallo");
+        // Holding the lock ourselves: must not hang.
+        let held = SINK.lock().unwrap();
+        try_line("verloren");
+        drop(held);
+        try_line("gelukt");
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("gelukt") && !text.contains("verloren"));
         assert!(fs::read_to_string(&path).unwrap().contains("hallo"));
         let big = "x".repeat(2000);
         for _ in 0..600 {

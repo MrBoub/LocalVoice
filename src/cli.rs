@@ -14,6 +14,9 @@ De diagnosemodi hieronder het liefst met LocalVoiceCli.exe (gewone console-app):
   LocalVoice --model        Latency-model (gesimuleerde tijd, deterministisch)
   LocalVoice --version";
 
+/// Used by the app itself, see `platform::crash`.
+pub(crate) const RESTART_ARG: &str = "--herstart";
+
 pub fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     main_with(&args);
@@ -23,19 +26,20 @@ pub fn main() {
 pub fn main_with(args: &[String]) {
     let has = |f: &str| args.iter().any(|a| a == f);
     let mode = args.first().map(String::as_str).unwrap_or("");
-    if mode.starts_with("--") && mode != "--tray" {
+    if mode.starts_with("--") && mode != "--tray" && mode != RESTART_ARG {
         // GUI-subsystem exe started from a terminal: borrow its console.
         platform::attach_console();
     }
     match mode {
-        "" | "--tray" => platform::tray(),
-        "--version" | "-V" => println!("LocalVoice {}", env!("CARGO_PKG_VERSION")),
+        "" | "--tray" => platform::tray(false),
+        RESTART_ARG => platform::tray(true),
+        "--version" | "-V" => println!("LocalVoice {}", crate::VERSION),
         "--selftest" => selftest(has("--long")),
         "--model" => model(),
         "--loopback" => platform::loopback(),
         "--console" => platform::console(has("--pair")),
         _ => {
-            println!("LocalVoice {}\n\n{USAGE}", env!("CARGO_PKG_VERSION"));
+            println!("LocalVoice {}\n\n{USAGE}", crate::VERSION);
             std::process::exit(2);
         }
     }
@@ -43,7 +47,9 @@ pub fn main_with(args: &[String]) {
 
 /// Runs the deterministic latency model (see `latency_model.rs`) for the
 /// standard configurations; `LOCALVOICE_SCENARIO` filters by name and
-/// `LOCALVOICE_SEEDS` (default 1) repeats each with other random seeds.
+/// `LOCALVOICE_SEEDS` (default 1) repeats each with other random seeds and
+/// `LOCALVOICE_EXPERIMENTS` (comma-separated keys or `all`) switches
+/// experiments on in the receiver's playout.
 fn model() {
     use crate::latency_model::{run_seeds, standard_models};
     let only = std::env::var("LOCALVOICE_SCENARIO").unwrap_or_default();
@@ -51,10 +57,16 @@ fn model() {
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(1);
-    for c in standard_models()
-        .into_iter()
-        .filter(|c| c.name.contains(&only))
-    {
+    let experiments = crate::experiments::Experiments::default().with_env_overrides();
+    println!("Experimenten: {}", experiments.summary());
+    // LOCALVOICE_SWEEP=laat: the late-write sweep instead of the standard set.
+    let set = if std::env::var("LOCALVOICE_SWEEP").is_ok_and(|v| v == "laat") {
+        crate::latency_model::late_write_sweep()
+    } else {
+        standard_models()
+    };
+    for mut c in set.into_iter().filter(|c| c.name.contains(&only)) {
+        c.experiments = experiments;
         println!("{}", run_seeds(&c, seeds).line(&c.name));
     }
 }
@@ -77,6 +89,22 @@ fn selftest(long: bool) {
             }
             Err(e) => {
                 println!("── {} : FOUT ({e})", s.name);
+                failed += 1;
+            }
+        }
+    }
+    // "Rondetijd meten" through the simulated chain (incl. B's ear cup).
+    for s in harness::round_trip_scenarios()
+        .into_iter()
+        .filter(|s| s.name.contains(&only))
+    {
+        match harness::run_round_trip(&s) {
+            Ok(r) => {
+                r.print();
+                failed += usize::from(!r.passed());
+            }
+            Err(e) => {
+                println!("── rondetijd: {} : FOUT ({e})", s.name);
                 failed += 1;
             }
         }
@@ -122,8 +150,9 @@ mod platform {
         std::process::exit(1);
     }
 
-    pub fn tray() {
-        if let Err(e) = crate::app::run() {
+    pub fn tray(after_crash: bool) {
+        if let Err(e) = crate::app::run(after_crash) {
+            crate::platform::crash::show_error("LocalVoice kan niet starten", &e);
             fail(e);
         }
     }
@@ -146,6 +175,7 @@ mod platform {
             capture_device: cfg.capture_device.clone(),
             render_device: cfg.render_device.clone(),
             low_latency: cfg.low_latency_mode,
+            experiments: cfg.experiments,
             ..Default::default()
         };
         let engine_cfg = EngineConfig {
@@ -154,12 +184,21 @@ mod platform {
             ..EngineConfig::app(paired)
         };
         let _ = crate::logfile::init(&config::default_dir().join("localvoice.log"));
-        crate::logfile::line(format!(
-            "LocalVoice {} --console gestart",
-            env!("CARGO_PKG_VERSION")
-        ));
-        let engine = Engine::start(engine_cfg, identity, &backend).unwrap_or_else(|e| fail(e));
+        crate::logfile::line(format!("LocalVoice {} --console gestart", crate::VERSION));
+        #[cfg(windows)]
+        match crate::platform::throttling::disable_power_throttling() {
+            Ok(msg) => crate::logfile::line(msg),
+            Err(e) => crate::logfile::line(e),
+        }
+        let engine = Engine::start_with(engine_cfg, identity, &backend, cfg.experiments)
+            .unwrap_or_else(|e| fail(e));
+        engine.set_high_pass(cfg.high_pass);
+        engine.set_beacon_targets(crate::platform::net::beacon_targets());
+        println!("Experimenten: {}", cfg.experiments.summary());
         let st = engine.state();
+        if let Some(e) = &st.audio_error {
+            println!("Geen geluid: {e}");
+        }
         for (label, info) in [("Microfoon", &st.capture), ("Headset  ", &st.render)] {
             if let Some(i) = info {
                 println!("{}", i.describe(label));
@@ -234,7 +273,7 @@ mod platform {
         std::process::exit(1);
     }
     pub fn attach_console() {}
-    pub fn tray() {
+    pub fn tray(_after_crash: bool) {
         unsupported()
     }
     pub fn loopback() {
